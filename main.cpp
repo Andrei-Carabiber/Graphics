@@ -51,7 +51,7 @@ public:
 
 	Ray(glm::vec3 origin, glm::vec3 direction) : origin(origin), direction(direction)
 	{
-		recursionDepth = 5;
+		recursionDepth = 4;
 	}
 	Ray(glm::vec3 origin, glm::vec3 direction, int recursionDepth) : origin(origin), direction(direction), recursionDepth(recursionDepth)
 	{
@@ -211,6 +211,34 @@ public:
 
 		return glm::vec2(theta * M_1_TWO_PI, phi * M_1_PI + 0.5);
 	}
+
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		if (material.normalMap == nullptr)
+			return hit.normal;
+
+		glm::vec3 N = hit.normal;
+
+		// Same local frame as in getUVCoordinates
+		glm::vec3 local = glm::normalize(glm::vec3(
+			inverseTransformationMatrix * glm::vec4(N, 0.0f)));
+
+		float theta = atan2(local.z, local.x);
+		float phi = std::asin(glm::clamp(local.y, -1.0f, 1.0f));
+
+		// Tangent: direction of increasing u (longitude), bitangent: direction of increasing v (latitude)
+		glm::vec3 localT(-sin(theta), 0.0f, cos(theta));
+		glm::vec3 localB(-sin(phi) * cos(theta), cos(phi), -sin(phi) * sin(theta));
+
+		glm::vec3 T = glm::normalize(glm::vec3(transformationMatrix * glm::vec4(localT, 0.0f)));
+		glm::vec3 B = glm::normalize(glm::vec3(transformationMatrix * glm::vec4(localB, 0.0f)));
+
+		glm::vec3 n = 2.0f * sampleTexture(material.normalMap, uv) - 1.0f;
+
+		// The image is sampled with v growing downwards, while the green channel of the
+		// normal maps points up in the image, so it goes against the bitangent
+		return glm::normalize(n.x * T - n.y * B + n.z * N);
+	}
 };
 
 /**
@@ -221,6 +249,24 @@ class Plane : public Object
 private:
 	glm::vec3 normal; ///< Normal of the Plane
 	glm::vec3 center; ///< Center of the Plane
+	glm::vec3 tangent;	 ///< Direction of increasing u on the plane
+	glm::vec3 bitangent; ///< Direction of increasing v on the plane
+
+	void computeTangentFrame()
+	{
+		if (abs(normal.y) > 0.99f)
+		{
+			// Horizontal plane (floor / ceiling): u along x, v along z
+			tangent = glm::vec3(1, 0, 0);
+			bitangent = glm::vec3(0, 0, 1);
+		}
+		else
+		{
+			// Any other plane (walls): u horizontal, v up along the plane
+			tangent = glm::normalize(glm::cross(glm::vec3(0, 1, 0), normal));
+			bitangent = glm::normalize(glm::cross(normal, tangent));
+		}
+	}
 
 public:
 	/**
@@ -232,10 +278,12 @@ public:
 	Plane(glm::vec3 normal, glm::vec3 center, glm::vec3 color) : normal(glm::normalize(normal)), center(center)
 	{
 		this->color = color;
+		computeTangentFrame();
 	}
 	Plane(glm::vec3 normal, glm::vec3 center, Material material) : normal(glm::normalize(normal)), center(center)
 	{
 		this->material = material;
+		computeTangentFrame();
 	}
 	/** Implementation of the intersection function*/
 	Hit intersect(Ray ray)
@@ -265,7 +313,18 @@ public:
 
 		glm::vec3 coor = hit.intersection;
 
-		return glm::vec2((coor.x + 1) / 2, (coor.z + 1) / 2);
+		return glm::vec2((glm::dot(coor, tangent) + 1) / 2, (glm::dot(coor, bitangent) + 1) / 2);
+	}
+
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		if (material.normalMap == nullptr)
+			return hit.normal;
+
+		glm::vec3 n = 2.0f * sampleTexture(material.normalMap, uv) - 1.0f;
+
+		// Green channel points up in the image, v grows downwards: it goes against the bitangent
+		return glm::normalize(n.x * tangent - n.y * bitangent + n.z * hit.normal);
 	}
 };
 
@@ -426,8 +485,9 @@ public:
 		n = glm::normalize(2.0f * n - 1.0f);
 
 		// 7. Transform from tangent space to local space
+		// Green channel points up in the image, v grows downwards: it goes against the bitangent
 		glm::vec3 mappedNormal = glm::normalize(
-			n.x * T +
+			n.x * T -
 			n.y * B +
 			n.z * N);
 
@@ -1063,6 +1123,16 @@ glm::vec3 trace_ray(Ray ray)
 			vec3 n = closest_hit.normal;
 			if (glm::dot(reflectedRayDirection, n) < 0.0f)
 				n = -n;
+
+			// Reflect about the normal-mapped normal, unless that would send the ray into the surface
+			if (objMaterial->normalMap != nullptr)
+			{
+				glm::vec2 uv = glm::fract(closest_hit.object->getUVCoordinates(closest_hit) * objMaterial->textureScaling);
+				vec3 mappedNormal = closest_hit.object->getMappedNormal(closest_hit, uv);
+				vec3 mappedDirection = glm::normalize(glm::reflect(ray.direction, mappedNormal));
+				if (glm::dot(mappedDirection, n) > 0.0f)
+					reflectedRayDirection = mappedDirection;
+			}
 			Ray reflectedRay = Ray(closest_hit.intersection + n * SECONDARY_RAY_COEFF * 10.0f, reflectedRayDirection, ray.recursionDepth - 1);
 			reflectedRay.comingFromMaterial = ray.comingFromMaterial;
 			color += trace_ray(reflectedRay) * objMaterial->reflection;
@@ -1222,7 +1292,8 @@ void sceneDefinition(glm::vec3 camera_origin)
 	// Polished tile floor: textured and slightly reflective
 	Material tileFloor;
 	tileFloor.texture = new ImageReader("./textures/tile072/Tiles_072_basecolor.png");
-	tileFloor.roughnessMap = new ImageReader("./textures/tile072/Tiles_072_roughness.png");
+	tileFloor.normalMap = new ImageReader("./textures/tile072/Tiles_072_normal.png");
+	tileFloor.roughnessMap =new ImageReader("./textures/tile072/Tiles_072_roughness.png");
 	tileFloor.ambientOcclusionMap = new ImageReader("./textures/tile072/Tiles_072_ambientOcclusion.png");
 	tileFloor.ambient = vec3(0.05f);
 	tileFloor.specular = vec3(0.3f);
@@ -1242,7 +1313,8 @@ void sceneDefinition(glm::vec3 camera_origin)
 
 	Material pebbles;
 	pebbles.texture = new ImageReader("./textures/pebbelsDiffuse.jpg");
-	pebbles.ambient = vec3(0.05f);
+	pebbles.normalMap = new ImageReader("./textures/pebbelsNormals.jpg");
+	pebbles.ambient =vec3(0.05f);
 	pebbles.specular = vec3(0.2f);
 	pebbles.shininess = 20.0f;
 	pebbles.textureScaling = glm::vec2(2.0f);
@@ -1375,8 +1447,8 @@ int main(int argc, const char *argv[])
 
 	clock_t t = clock(); // variable for keeping the time of the rendering
 
-	int width = 2048;  // width of the image
-	int height = 1536; // height of the image
+	int width = 1024;  // width of the image
+	int height = 800; // height of the image
 	float fov = 90;	   // field of view
 
 	float distanceFromCamera = 1;
