@@ -51,7 +51,7 @@ public:
 
 	Ray(glm::vec3 origin, glm::vec3 direction) : origin(origin), direction(direction)
 	{
-		recursionDepth = 3;
+		recursionDepth = 5;
 	}
 	Ray(glm::vec3 origin, glm::vec3 direction, int recursionDepth) : origin(origin), direction(direction), recursionDepth(recursionDepth)
 	{
@@ -866,11 +866,11 @@ vector<Object *> objects; ///< A list of all objects in the scene
 /**
  * Functions that computes if a ray intersects with an object that isnt light source return true, else false
  * @param ray Ray that is checked if blocked by an object
- * @return a float between 0 and 1. It represents shadow coefficient. 0 means path is totally blocked, 1 means not blocked at all
+ * @return per-channel shadow coefficient between 0 and 1. 0 means path is totally blocked, 1 means not blocked at all
  */
-float getShadow(Ray ray, float distance)
+glm::vec3 getShadow(Ray ray, float distance)
 {
-	float coeff = 1;
+	glm::vec3 coeff(1.0f);
 	for (size_t i = 0; i < objects.size(); i++)
 	{
 		Hit hit = objects[i]->intersect(ray);
@@ -878,7 +878,7 @@ float getShadow(Ray ray, float distance)
 		{
 			if (!hit.object->getMaterial().refracts)
 			{
-				return 0.0f;
+				return glm::vec3(0.0f);
 			}
 
 			Object *hitObj = hit.object;
@@ -889,7 +889,7 @@ float getShadow(Ray ray, float distance)
 				continue;
 			}
 			float insideDistance = glm::distance(hit.intersection, otherHit.intersection);
-			coeff = coeff * pow(M_E, -1.0f * hit.object->getMaterial().absorptionIndex * insideDistance);
+			coeff *= glm::exp(-hit.object->getMaterial().absorption * insideDistance);
 		}
 	}
 	return coeff;
@@ -968,9 +968,9 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 		glm::vec3 lightPointVector = light->position - point;
 		glm::vec3 normalLight = glm::normalize(lightPointVector);
 		// Shadow calculation
-		float shadowCoeff = getShadow(Ray(point + geometricNormal * SECONDARY_RAY_COEFF, normalLight),
-									  glm::length(lightPointVector));
-		if (shadowCoeff <= 0.001f)
+		glm::vec3 shadowCoeff = getShadow(Ray(point + geometricNormal * SECONDARY_RAY_COEFF, normalLight),
+										  glm::length(lightPointVector));
+		if (max(shadowCoeff.r, max(shadowCoeff.g, shadowCoeff.b)) <= 0.001f)
 		{
 			continue;
 		}
@@ -1117,6 +1117,9 @@ glm::vec3 trace_ray(Ray ray)
 				color += reflactedColor * fresnelCoeff;
 			}
 		}
+
+		// Beer-Lambert absorption along the path travelled through the current medium (no-op in air)
+		color *= glm::exp(-ray.comingFromMaterial->absorption * closest_hit.distance);
 	}
 	else
 	{
@@ -1142,8 +1145,8 @@ void sceneDefinition(glm::vec3 camera_origin)
 	material_Refractive.specular = glm::vec3(0);
 	material_Refractive.shininess = 0;
 	material_Refractive.refracts = true;
-	material_Refractive.refractiveIndex = 2.0;
-	material_Refractive.absorptionIndex = 1.0;
+	material_Refractive.refractiveIndex = 1.2f;
+	material_Refractive.absorption = glm::vec3(0.5f, 0.1f, 0.2f); // green glass: absorbs red and blue
 
 	Material material_reflecting;
 	material_reflecting.diffuse = glm::vec3(0.2f, 0.2f, 1.0f);
@@ -1216,43 +1219,155 @@ void sceneDefinition(glm::vec3 camera_origin)
 	earthTexture.specular = vec3(0.3f);
 	earthTexture.shininess = 30.0f;
 
-	// Planes
+	// Polished tile floor: textured and slightly reflective
+	Material tileFloor;
+	tileFloor.texture = new ImageReader("./textures/tile072/Tiles_072_basecolor.png");
+	tileFloor.roughnessMap = new ImageReader("./textures/tile072/Tiles_072_roughness.png");
+	tileFloor.ambientOcclusionMap = new ImageReader("./textures/tile072/Tiles_072_ambientOcclusion.png");
+	tileFloor.ambient = vec3(0.05f);
+	tileFloor.specular = vec3(0.3f);
+	tileFloor.shininess = 40.0f;
+	tileFloor.reflection = 0.25f;
+	tileFloor.textureScaling = glm::vec2(0.25f);
+
+	// Brushed metal: textured, roughness-mapped and partially reflective
+	Material metal;
+	metal.texture = new ImageReader("./textures/metalDiffuse.jpg");
+	metal.roughnessMap = new ImageReader("./textures/metalRoughness.hdr");
+	metal.ambient = vec3(0.05f);
+	metal.specular = vec3(0.9f);
+	metal.shininess = 60.0f;
+	metal.reflection = 0.35f;
+	metal.textureScaling = glm::vec2(2.0f);
+
+	Material pebbles;
+	pebbles.texture = new ImageReader("./textures/pebbelsDiffuse.jpg");
+	pebbles.ambient = vec3(0.05f);
+	pebbles.specular = vec3(0.2f);
+	pebbles.shininess = 20.0f;
+	pebbles.textureScaling = glm::vec2(2.0f);
+
+	// Helper for coloured glass: absorption is what the glass removes per unit distance
+	auto makeGlass = [](glm::vec3 absorption, float refractiveIndex)
+	{
+		Material m;
+		m.diffuse = glm::vec3(0.0f);
+		m.specular = glm::vec3(0.6f);
+		m.shininess = 120.0f;
+		m.refracts = true;
+		m.refractiveIndex = refractiveIndex;
+		m.absorption = absorption;
+		return m;
+	};
+	Material redGlass = makeGlass(glm::vec3(0.05f, 0.7f, 0.7f), 1.5f);
+	Material blueGlass = makeGlass(glm::vec3(0.7f, 0.35f, 0.05f), 1.5f);
+	Material amberGlass = makeGlass(glm::vec3(0.05f, 0.3f, 1.0f), 1.5f);
+	Material clearGlass = makeGlass(glm::vec3(0.02f), 1.5f);
+
+	// Absorbing medium without a surface: index 1 so rays pass straight through and are only attenuated
+	Material smoke = makeGlass(glm::vec3(0.4f, 0.37f, 0.33f), 1.0f);
+	smoke.specular = glm::vec3(0.0f);
+
+	auto makeDiffuse = [](glm::vec3 color)
+	{
+		Material m;
+		m.diffuse = color;
+		m.ambient = color * 0.1f;
+		m.specular = glm::vec3(0.6f);
+		m.shininess = 40.0f;
+		return m;
+	};
+
+	const float floorY = -3.0f;
+
+	// Room: bigger box so that objects can be placed further from the camera
 	glm::vec3 boxPoints[] = {
 		glm::vec3(0, 0, -100),
-		glm::vec3(0, 0, 30),
-		glm::vec3(-15, 0, 0),
-		glm::vec3(15, 0, 0),
-		glm::vec3(0, -3, 0),
+		glm::vec3(0, 0, 42),
+		glm::vec3(-19, 0, 0),
+		glm::vec3(19, 0, 0),
+		glm::vec3(0, floorY, 0),
 		glm::vec3(0, 27, 0)};
 
 	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[0]), boxPoints[0], planeColorBlue));
 	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[1]), boxPoints[1], planeColorGreen));
 	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[2]), boxPoints[2], planeColorRed));
 	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[3]), boxPoints[3], planeColorBlue));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[4]), boxPoints[4], planeColorWhitish));
+	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[4]), boxPoints[4], tileFloor));
 	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[5]), boxPoints[5], planeColorBlack));
 
-	Cone *yellowCone = new Cone(texturedMaterial);
+	// Upright cone with its apex at `apex` and its base on the floor
+	auto addCone = [&](glm::vec3 apex, float baseRadius, Material material)
+	{
+		Cone *cone = new Cone(material);
+		cone->setTransformation(
+			glm::translate(glm::mat4(1.0f), apex) *
+			glm::scale(glm::mat4(1.0f), glm::vec3(baseRadius, apex.y - floorY, baseRadius)) *
+			glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
+		objects.push_back(cone);
+	};
 
-	yellowCone->setTransformation(
-		glm::translate(glm::mat4(1.0f), glm::vec3(5.0f, 9.0f, 14.0f)) *
-		glm::scale(glm::mat4(1.0f), glm::vec3(3.0f, 12.0f, 3.0f)) *
-		glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
+	// Centrepiece: big mirror sphere surrounded by a ring of small spheres,
+	// alternating opaque colours and coloured glass
+	const glm::vec3 ringCenter(0.0f, floorY, 24.0f);
+	objects.push_back(new Sphere(4.0f, ringCenter + glm::vec3(0, 4.0f, 0), material_reflecting));
 
-	objects.push_back(yellowCone);
+	Material ringMaterials[] = {
+		red_specular, amberGlass,
+		makeDiffuse(glm::vec3(0.9f, 0.8f, 0.1f)), blueGlass,
+		makeDiffuse(glm::vec3(0.1f, 0.8f, 0.8f)), redGlass,
+		makeDiffuse(glm::vec3(0.8f, 0.2f, 0.8f)), clearGlass};
+	const int ringCount = 8;
+	const float ringRadius = 7.5f;
+	const float ringSphereRadius = 1.0f;
+	for (int k = 0; k < ringCount; k++)
+	{
+		float angle = (k + 0.5f) * M_TWO_PI / ringCount;
+		glm::vec3 position = ringCenter + glm::vec3(ringRadius * cos(angle), ringSphereRadius, ringRadius * sin(angle));
+		objects.push_back(new Sphere(ringSphereRadius, position, ringMaterials[k]));
+	}
 
-	Sphere *sphere = new Sphere(2.25, glm::vec3(-2, -0.5, 7), earthTexture);
-	sphere->setTransformation(
+	// Absorption vs thickness: same glass, growing radius -> darker and more saturated
+	float rowRadii[] = {0.5f, 0.9f, 1.4f, 2.0f};
+	glm::vec2 rowPositions[] = {{-2.2f, 7.0f}, {-3.9f, 8.0f}, {-6.4f, 9.5f}, {-10.0f, 11.5f}};
+	for (int k = 0; k < 4; k++)
+	{
+		objects.push_back(new Sphere(rowRadii[k], glm::vec3(rowPositions[k].x, floorY + rowRadii[k], rowPositions[k].y), material_Refractive));
+	}
+
+	// Coloured glass cluster: spheres overlap in view, so colours filter each other
+	// and their tinted shadows mix on the floor
+	objects.push_back(new Sphere(1.5f, glm::vec3(4.5f, floorY + 1.5f, 8.0f), redGlass));
+	objects.push_back(new Sphere(1.5f, glm::vec3(7.5f, floorY + 1.5f, 11.0f), blueGlass));
+	objects.push_back(new Sphere(1.2f, glm::vec3(6.6f, floorY + 1.2f, 7.5f), amberGlass));
+
+	// Absorbing medium: a ball of smoke around a textured sphere, raised on a pedestal
+	// so it is visible above the glass spheres in front
+	addCone(glm::vec3(10.0f, 3.2f, 20.0f), 1.6f, yellowConeColor);
+	objects.push_back(new Sphere(1.2f, glm::vec3(10.0f, 4.4f, 20.0f), pebbles));
+	objects.push_back(new Sphere(2.6f, glm::vec3(10.0f, 4.4f, 20.0f), smoke));
+
+	// Brushed metal sphere on a pedestal
+	addCone(glm::vec3(-14.0f, 1.2f, 22.0f), 1.6f, greenConeColor);
+	objects.push_back(new Sphere(2.2f, glm::vec3(-14.0f, 3.4f, 22.0f), metal));
+
+	// Earth balanced on a cobblestone cone
+	addCone(glm::vec3(-11.0f, 3.0f, 33.0f), 2.5f, texturedMaterial);
+	Sphere *earth = new Sphere(2.25f, glm::vec3(-11.0f, 5.25f, 33.0f), earthTexture);
+	earth->setTransformation(
 		glm::rotate(
 			glm::mat4(1.0f),
 			glm::radians(260.0f),
 			glm::vec3(0.2, 0.8, 0)));
-	objects.push_back(sphere);
+	objects.push_back(earth);
+
+	// Tall cobblestone cone at the back
+	addCone(glm::vec3(11.0f, 11.0f, 34.0f), 3.0f, texturedMaterial);
 
 	// Lights
-	lights.push_back(new Light(glm::vec3(0, 26, 5), glm::vec3(1.0f)));
-	lights.push_back(new Light(glm::vec3(0, 1, 12), glm::vec3(1.0f)));
-	lights.push_back(new Light(glm::vec3(0, 5, 1), glm::vec3(1.0f)));
+	lights.push_back(new Light(glm::vec3(0, 20, 12), glm::vec3(7.0f)));
+	lights.push_back(new Light(glm::vec3(-10, 8, 2), glm::vec3(2.5f)));
+	lights.push_back(new Light(glm::vec3(10, 9, 28), glm::vec3(3.5f)));
 }
 
 int main(int argc, const char *argv[])
