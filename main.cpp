@@ -19,6 +19,9 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <random>
+#include <algorithm>
+#include <numeric>
 
 using namespace std;
 using glm::mat4;
@@ -981,10 +984,65 @@ public:
 	{
 		color = glm::vec3(1.0);
 	}
+	float radius = 0.0f; ///< Size of the light source: 0 is a point light (hard shadows), bigger gives softer shadows
 	Light(glm::vec3 position, glm::vec3 color) : position(position), color(color)
 	{
 	}
+	Light(glm::vec3 position, glm::vec3 color, float radius) : position(position), color(color), radius(radius)
+	{
+	}
 };
+
+/**
+ Stochastic ray tracing: every pixel is sampled with SAMPLES_PER_AXIS x SAMPLES_PER_AXIS rays.
+ The pixel is split into a grid and each ray goes through a random point of its own cell
+ (stratified jittering), which gives anti-aliasing. Each of those rays also looks at a different
+ random point of every light, which gives soft shadows.
+ With 1 the renderer shoots one ray through the pixel centre and lights are points, as before.
+ Render time grows with the square of this number.
+ */
+const int SAMPLES_PER_AXIS = 3;
+
+/// Random numbers: one generator per thread, so that threads do not share state
+std::atomic<unsigned int> randomSeedCounter(1);
+thread_local std::mt19937 randomGenerator(7919u * randomSeedCounter++);
+
+/** Uniform random number in [0, 1) */
+float randomFloat()
+{
+	return (randomGenerator() >> 8) * (1.0f / 16777216.0f);
+}
+
+/// Cell of the light that the current pixel sample looks at. The main loop gives every sample
+/// of a pixel a different cell, so the samples of one pixel cover the whole light evenly.
+thread_local int lightSampleCell = 0;
+
+/**
+ Picks the point of the light that the current sample uses for its shadow ray
+ @param light The light source
+ @param toLight Normalized direction from the shaded point to the centre of the light
+ @return A random point on the disc of the light that faces the shaded point, or its centre for point lights
+ */
+glm::vec3 sampleLightPoint(Light *light, glm::vec3 toLight)
+{
+	if (light->radius <= 0.0f || SAMPLES_PER_AXIS <= 1)
+		return light->position;
+
+	// Random point inside the cell of the unit square assigned to this sample
+	float u = (lightSampleCell % SAMPLES_PER_AXIS + randomFloat()) / SAMPLES_PER_AXIS;
+	float v = (lightSampleCell / SAMPLES_PER_AXIS + randomFloat()) / SAMPLES_PER_AXIS;
+
+	// Unit square -> disc with uniform density
+	float r = light->radius * sqrt(u);
+	float phi = M_TWO_PI * v;
+
+	// Two axes perpendicular to the direction towards the light
+	glm::vec3 helper = abs(toLight.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
+	glm::vec3 axisA = glm::normalize(glm::cross(helper, toLight));
+	glm::vec3 axisB = glm::cross(toLight, axisA);
+
+	return light->position + r * (cos(phi) * axisA + sin(phi) * axisB);
+}
 
 glm::vec3 toneMapping(glm::vec3 intensity)
 {
@@ -1158,9 +1216,12 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 
 		glm::vec3 lightPointVector = light->position - point;
 		glm::vec3 normalLight = glm::normalize(lightPointVector);
-		// Shadow calculation
-		glm::vec3 shadowCoeff = getShadow(Ray(point + geometricNormal * SECONDARY_RAY_COEFF, normalLight),
-										  glm::length(lightPointVector));
+		// Shadow calculation: the shadow ray goes to a random point of the light (soft shadows),
+		// while the shading itself keeps using the centre of the light
+		glm::vec3 shadowOrigin = point + geometricNormal * SECONDARY_RAY_COEFF;
+		glm::vec3 shadowVector = sampleLightPoint(light, normalLight) - shadowOrigin;
+		glm::vec3 shadowCoeff = getShadow(Ray(shadowOrigin, glm::normalize(shadowVector)),
+										  glm::length(shadowVector));
 		if (max(shadowCoeff.r, max(shadowCoeff.g, shadowCoeff.b)) <= 0.001f)
 		{
 			continue;
@@ -1493,9 +1554,10 @@ void sceneDefinition(glm::vec3 camera_origin)
 	objects.push_back(earth);
 
 	// ---------- Lights ----------
-	lights.push_back(new Light(glm::vec3(-6, 14, 2), glm::vec3(6.0f)));
-	lights.push_back(new Light(glm::vec3(9, 8, 5), glm::vec3(3.0f)));
-	lights.push_back(new Light(glm::vec3(0, 12, 26), glm::vec3(3.0f)));
+	// The last parameter is the size of the light: bigger lights give softer shadows
+	lights.push_back(new Light(glm::vec3(-6, 14, 2), glm::vec3(6.0f), 1.2f));
+	lights.push_back(new Light(glm::vec3(9, 8, 5), glm::vec3(3.0f), 0.8f));
+	lights.push_back(new Light(glm::vec3(0, 12, 26), glm::vec3(3.0f), 1.0f));
 }
 
 int main(int argc, const char *argv[])
@@ -1523,26 +1585,51 @@ int main(int argc, const char *argv[])
 
 	// Render on all CPU cores: every thread keeps taking the next column that is not rendered yet.
 	// Pixels are independent and the scene is only read, so no locking is needed.
+	const int sampleCount = SAMPLES_PER_AXIS * SAMPLES_PER_AXIS;
 	std::atomic<int> nextColumn(0);
 	auto renderColumns = [&]()
 	{
+		// Which cell of the lights each sample of the pixel uses; reshuffled for every pixel
+		vector<int> lightCells(sampleCount);
+		std::iota(lightCells.begin(), lightCells.end(), 0);
+
 		int i;
 		while ((i = nextColumn++) < width)
 			for (int j = 0; j < height; j++)
 			{
+				if (sampleCount > 1)
+					std::shuffle(lightCells.begin(), lightCells.end(), randomGenerator);
 
-				// Definition of the ray
-				float pointX = leftEdge + i * pixel_width + pixel_width / 2;
-				float pointY = topEdge - j * pixel_width - pixel_width / 2;
+				glm::vec3 color(0.0f);
+				for (int sample = 0; sample < sampleCount; sample++)
+				{
+					// Position of the sample inside the pixel, in [0, 1): a random point of its
+					// grid cell, or the pixel centre when there is a single sample
+					float offsetX = 0.5f;
+					float offsetY = 0.5f;
+					if (sampleCount > 1)
+					{
+						offsetX = (sample % SAMPLES_PER_AXIS + randomFloat()) / SAMPLES_PER_AXIS;
+						offsetY = (sample / SAMPLES_PER_AXIS + randomFloat()) / SAMPLES_PER_AXIS;
+					}
+					lightSampleCell = lightCells[sample];
 
-				glm::vec3 pixel_center(pointX, pointY, viewport_center.z);
+					// Definition of the ray
+					float pointX = leftEdge + (i + offsetX) * pixel_width;
+					float pointY = topEdge - (j + offsetY) * pixel_width;
 
-				glm::vec3 direction = pixel_center - camera_origin;
-				direction = glm::normalize(direction);
-				Ray ray(camera_origin, direction); // ray traversal
+					glm::vec3 pixel_point(pointX, pointY, viewport_center.z);
 
-				glm::vec3 color = toneMapping(trace_ray(ray));
-				image.setPixel(i, j, color);
+					glm::vec3 direction = pixel_point - camera_origin;
+					direction = glm::normalize(direction);
+					Ray ray(camera_origin, direction); // ray traversal
+
+					// Each sample is limited to what the image can display before averaging,
+					// otherwise one very bright sample would wipe out the anti-aliasing of an edge
+					color += glm::min(trace_ray(ray), glm::vec3(1.0f));
+				}
+
+				image.setPixel(i, j, toneMapping(color / (float)sampleCount));
 			}
 	};
 
