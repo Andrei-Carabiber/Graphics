@@ -1113,6 +1113,130 @@ glm::vec3 sampleEnvironment(glm::vec3 direction)
 }
 
 /**
+ Perlin noise: a smooth pseudo-random function of a 3D point.
+ Space is divided into unit cubes. Every cube corner gets a pseudo-random gradient direction
+ (chosen through a permutation table, so the same corner always gets the same one). The value
+ at a point is the smooth interpolation of the 8 corner contributions, where each contribution
+ is the dot product of the corner gradient with the vector from that corner to the point.
+ */
+class PerlinNoise
+{
+private:
+	int permutation[512]; ///< Random permutation of 0..255, stored twice to avoid wrapping indices
+
+	/** Smooth step 6t^5 - 15t^4 + 10t^3: its first and second derivatives are 0 at t = 0 and t = 1 */
+	static float fade(float t)
+	{
+		return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+	}
+
+	/** Dot product of (x, y, z) with one of 12 gradient directions (the edges of a cube), chosen by the hash */
+	static float gradient(int hash, float x, float y, float z)
+	{
+		int h = hash & 15;
+		float u = h < 8 ? x : y;
+		float v = h < 4 ? y : (h == 12 || h == 14 ? x : z);
+		return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
+	}
+
+public:
+	PerlinNoise(unsigned int seed = 2024)
+	{
+		std::iota(permutation, permutation + 256, 0);
+		std::mt19937 generator(seed);
+		std::shuffle(permutation, permutation + 256, generator);
+		for (int i = 0; i < 256; i++)
+			permutation[256 + i] = permutation[i];
+	}
+
+	/** Noise value at a point, roughly in [-1, 1]; it is 0 at every point with integer coordinates */
+	float noise(glm::vec3 p) const
+	{
+		glm::vec3 cell = glm::floor(p);
+		// Corner of the cube that contains the point
+		int X = (int)cell.x & 255;
+		int Y = (int)cell.y & 255;
+		int Z = (int)cell.z & 255;
+		// Position of the point inside the cube
+		float x = p.x - cell.x;
+		float y = p.y - cell.y;
+		float z = p.z - cell.z;
+
+		float u = fade(x);
+		float v = fade(y);
+		float w = fade(z);
+
+		// Hashes of the 8 corners
+		int A = permutation[X] + Y;
+		int AA = permutation[A] + Z;
+		int AB = permutation[A + 1] + Z;
+		int B = permutation[X + 1] + Y;
+		int BA = permutation[B] + Z;
+		int BB = permutation[B + 1] + Z;
+
+		// Interpolate the corner contributions along x, then y, then z
+		float x00 = glm::mix(gradient(permutation[AA], x, y, z), gradient(permutation[BA], x - 1, y, z), u);
+		float x10 = glm::mix(gradient(permutation[AB], x, y - 1, z), gradient(permutation[BB], x - 1, y - 1, z), u);
+		float x01 = glm::mix(gradient(permutation[AA + 1], x, y, z - 1), gradient(permutation[BA + 1], x - 1, y, z - 1), u);
+		float x11 = glm::mix(gradient(permutation[AB + 1], x, y - 1, z - 1), gradient(permutation[BB + 1], x - 1, y - 1, z - 1), u);
+
+		return glm::mix(glm::mix(x00, x10, v), glm::mix(x01, x11, v), w);
+	}
+
+	/** Turbulence: sum of |noise| over several octaves, each with double the frequency and half the amplitude */
+	float turbulence(glm::vec3 p, int octaves) const
+	{
+		float sum = 0.0f;
+		float frequency = 1.0f;
+		for (int i = 0; i < octaves; i++)
+		{
+			sum += abs(noise(p * frequency)) / frequency;
+			frequency *= 2.0f;
+		}
+		return sum;
+	}
+};
+
+const PerlinNoise perlin;
+
+/**
+ Marble: parallel stripes (a sine along a diagonal) whose phase is pushed around by turbulence,
+ which turns the straight stripes into veins
+ @return Colour of the marble at the given point
+ */
+glm::vec3 marbleColor(glm::vec3 point, const Material &material)
+{
+	glm::vec3 p = point * material.noiseScale;
+	float stripes = sin((p.x + 0.6f * p.y + 0.3f * p.z) * (float)M_PI + 6.0f * perlin.turbulence(p, 5));
+	float t = 0.5f + 0.5f * stripes;
+	// Keep the veins thin: most of the stone has the base colour
+	t = pow(t, 0.35f);
+	return glm::mix(material.noiseColor, material.diffuse, t);
+}
+
+/**
+ Bumps: treats the noise as a height field and tilts the normal against its slope
+ @return The perturbed normal
+ */
+glm::vec3 noiseBumpNormal(glm::vec3 point, glm::vec3 normal, const Material &material)
+{
+	glm::vec3 p = point * material.noiseScale;
+	const float step = 0.01f;
+
+	// Gradient of the noise by finite differences
+	float center = perlin.noise(p);
+	glm::vec3 slope(
+		perlin.noise(p + glm::vec3(step, 0, 0)) - center,
+		perlin.noise(p + glm::vec3(0, step, 0)) - center,
+		perlin.noise(p + glm::vec3(0, 0, step)) - center);
+	slope /= step;
+
+	// Only the part of the slope along the surface tilts the normal
+	slope -= glm::dot(slope, normal) * normal;
+	return glm::normalize(normal - material.noiseBump * slope);
+}
+
+/**
  * Functions that computes if a ray intersects with an object that isnt light source return true, else false
  * @param ray Ray that is checked if blocked by an object
  * @return per-channel shadow coefficient between 0 and 1. 0 means path is totally blocked, 1 means not blocked at all
@@ -1190,6 +1314,17 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 	if (material.normalMap != nullptr)
 	{
 		shadingNormal = hit.object->getMappedNormal(hit, uv);
+	}
+
+	// Procedural textures from Perlin noise, evaluated at the 3D position of the point
+	if (material.noiseMarble)
+	{
+		diffuseColor = marbleColor(point, material);
+		ambientColor = diffuseColor;
+	}
+	if (material.noiseBump > 0.0f)
+	{
+		shadingNormal = noiseBumpNormal(point, shadingNormal, material);
 	}
 	float ao = 1.0f;
 
@@ -1446,13 +1581,18 @@ void sceneDefinition(glm::vec3 camera_origin)
 	ceramic.specular = glm::vec3(0.9f);
 	ceramic.shininess = 120.0f;
 	ceramic.reflection = 0.15f;
+	// Perlin noise bumps: an uneven, hand-made glaze
+	ceramic.noiseBump = 0.25f;
+	ceramic.noiseScale = 7.0f;
 
-	// Matte plaster for the statue
-	Material plaster;
-	plaster.diffuse = glm::vec3(0.85f, 0.83f, 0.78f);
-	plaster.ambient = glm::vec3(0.08f);
-	plaster.specular = glm::vec3(0.1f);
-	plaster.shininess = 10.0f;
+	// Perlin noise marble for the statue: white stone with dark veins
+	Material veinedMarble;
+	veinedMarble.diffuse = glm::vec3(0.9f, 0.88f, 0.84f);
+	veinedMarble.specular = glm::vec3(0.4f);
+	veinedMarble.shininess = 60.0f;
+	veinedMarble.noiseMarble = true;
+	veinedMarble.noiseColor = glm::vec3(0.12f, 0.16f, 0.22f);
+	veinedMarble.noiseScale = 0.9f;
 
 	// Helper for coloured glass: absorption is what the glass removes per unit distance
 	auto makeGlass = [](glm::vec3 absorption, float refractiveIndex)
@@ -1521,9 +1661,9 @@ void sceneDefinition(glm::vec3 camera_origin)
 	// Glazed teapot
 	addMesh("./meshes/teapot.obj", ceramic, 2.4f, 5.0f, 8.5f, turnY(0.0f));
 
-	// Plaster statue at the back
+	// Marble statue at the back (Perlin noise)
 	// (the file has z as its up axis, so it is first turned upright)
-	addMesh("./meshes/lucy.obj", plaster, 10.0f, -9.5f, 22.0f,
+	addMesh("./meshes/lucy.obj", veinedMarble, 10.0f, -9.5f, 22.0f,
 			turnY(0.0f) * glm::rotate(glm::mat4(1.0f), glm::radians(-90.0f), glm::vec3(1, 0, 0)));
 
 	// Absorbing medium: four spheres of exactly the same blue glass, only the size changes.

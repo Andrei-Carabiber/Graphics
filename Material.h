@@ -30,6 +30,13 @@ struct Material
     ImageReader *ambientOcclusionMap = nullptr;
     ImageReader *roughnessMap = nullptr;
     glm::vec2 textureScaling = glm::vec2(1.0);
+
+    /* Procedural textures based on Perlin noise. They are computed from the 3D position of the
+       shaded point, so they need no texture coordinates and work on any object, meshes included. */
+    bool noiseMarble = false;                  /* Marble pattern: `diffuse` is the stone, `noiseColor` the veins */
+    glm::vec3 noiseColor = glm::vec3(0.0f);    /* Second colour of the pattern */
+    float noiseScale = 1.0f;                   /* Frequency of the noise: bigger gives smaller features */
+    float noiseBump = 0.0f;                    /* Strength of the bumps that the noise adds to the normal, 0 = none */
 };
 
 #endif /* Material_h */
