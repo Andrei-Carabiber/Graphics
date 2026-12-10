@@ -16,6 +16,9 @@
 #include "Material.h"
 #include <string>
 #include <sstream>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
 using namespace std;
 using glm::mat4;
@@ -859,13 +862,31 @@ private:
 		}
 	}
 
+	/** Smooth per-vertex normals (area-weighted average of the adjacent faces), for files without normals */
+	void computeSmoothNormals()
+	{
+		normals.assign(vertices.size(), vec3(0.0f));
+		for (size_t i = 0; i < faces.size(); i++)
+		{
+			const glm::ivec3 &f = faces[i];
+			vec3 faceNormal = glm::cross(vertices[f.y] - vertices[f.x], vertices[f.z] - vertices[f.x]);
+			normals[f.x] += faceNormal;
+			normals[f.y] += faceNormal;
+			normals[f.z] += faceNormal;
+		}
+		for (size_t i = 0; i < normals.size(); i++)
+		{
+			float length = glm::length(normals[i]);
+			normals[i] = length > 0.0f ? normals[i] / length : vec3(0, 1, 0);
+		}
+		faces_n = faces;
+	}
+
 public:
 	Mesh(const char *path, Material material)
 	{
 		this->material = material;
 		readMesh(path);
-		cout << "Number of vertices: " << vertices.size() << endl;
-		cout << "Number of triangles: " << faces.size() << endl;
 	}
 
 	void transform(glm::mat4 matrix)
@@ -873,6 +894,19 @@ public:
 		for (size_t i = 0; i < vertices.size(); i++)
 		{
 			vertices[i] = matrix * vec4(vertices[i], 1);
+		}
+
+		if (!normals.empty() && faces_n.size() == faces.size())
+		{
+			glm::mat4 normalTransform = glm::transpose(glm::inverse(matrix));
+			for (size_t i = 0; i < normals.size(); i++)
+			{
+				normals[i] = glm::normalize(vec3(normalTransform * vec4(normals[i], 0)));
+			}
+		}
+		else
+		{
+			computeSmoothNormals();
 		}
 
 		vector<int> all_faces;
@@ -883,9 +917,16 @@ public:
 		this->tree = new AABB_Tree();
 		computeTree(this->tree, all_faces);
 	}
+
 	Hit intersect(Ray ray)
 	{
 		return intersect(ray, this->tree);
+	}
+
+	// Meshes are not textured: the OBJ texture coordinates are not read
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		return glm::vec2(0);
 	}
 };
 
@@ -921,6 +962,56 @@ glm::vec3 toneMapping(glm::vec3 intensity)
 vector<Light *> lights; ///< A list of lights in the scene
 glm::vec3 ambient_light(0.1f);
 vector<Object *> objects; ///< A list of all objects in the scene
+
+ImageReader *environmentMap = nullptr; ///< Equirectangular (latitude-longitude) image seen by rays that leave the scene
+/// Upper limit for environment values. Lamps and windows in HDR images are many times brighter than white;
+/// with one ray per pixel, their reflections in finely detailed surfaces show up as isolated white pixels.
+/// 1.0 is what the final image can display anyway, so the directly visible background does not change.
+float environmentMaxValue = 1.0f;
+
+/**
+ * Looks up the environment map in a given direction, with bilinear filtering
+ * @param direction Direction of the ray leaving the scene
+ * @return Linear colour of the environment, black if there is no environment map
+ */
+glm::vec3 sampleEnvironment(glm::vec3 direction)
+{
+	if (environmentMap == nullptr)
+		return glm::vec3(0.0f);
+
+	direction = glm::normalize(direction);
+
+	// Longitude around the y axis (+z in the centre of the image) and latitude (v = 0 at the bottom)
+	float u = atan2(direction.x, direction.z) * M_1_TWO_PI + 0.5f;
+	float v = asin(glm::clamp(direction.y, -1.0f, 1.0f)) * M_1_PI + 0.5f;
+	u -= floor(u);
+
+	int W = environmentMap->width();
+	int H = environmentMap->height();
+
+	float x = u * W - 0.5f;
+	float y = v * H - 0.5f;
+	int i0 = (int)floor(x);
+	int j0 = (int)floor(y);
+	float fx = x - i0;
+	float fy = y - j0;
+
+	// Wrap around horizontally, clamp at the poles
+	int iA = ((i0 % W) + W) % W;
+	int iB = (iA + 1) % W;
+	int jA = glm::clamp(j0, 0, H - 1);
+	int jB = glm::clamp(j0 + 1, 0, H - 1);
+
+	glm::vec3 bottom = glm::mix(environmentMap->getPixel(iA, jA), environmentMap->getPixel(iB, jA), fx);
+	glm::vec3 top = glm::mix(environmentMap->getPixel(iA, jB), environmentMap->getPixel(iB, jB), fx);
+	glm::vec3 color = glm::mix(bottom, top, fy);
+
+	// Gamma decoding
+	if (!environmentMap->isHDR())
+		color = glm::pow(color, glm::vec3(2.2f));
+
+	return glm::min(color, glm::vec3(environmentMaxValue));
+}
 
 /**
  * Functions that computes if a ray intersects with an object that isnt light source return true, else false
@@ -1183,7 +1274,8 @@ glm::vec3 trace_ray(Ray ray)
 	}
 	else
 	{
-		color = glm::vec3(0.0, 0.0, 0.0);
+		// The ray left the scene: it sees the environment
+		color = sampleEnvironment(ray.direction);
 	}
 	return color;
 }
@@ -1192,131 +1284,82 @@ glm::vec3 trace_ray(Ray ray)
  */
 void sceneDefinition(glm::vec3 camera_origin)
 {
+	const float floorY = -3.0f;
 
-	Material red_specular;
-	red_specular.diffuse = glm::vec3(1.0f, 0.1f, 0.1f);
-	red_specular.ambient = glm::vec3(0.01f, 0.03f, 0.03f);
-	red_specular.specular = glm::vec3(0.8);
-	red_specular.shininess = 10.0;
+	// ---------- Materials ----------
 
-	Material material_Refractive;
-	material_Refractive.diffuse = glm::vec3(0.7f, 0.9f, 0.7f);
-	material_Refractive.ambient = glm::vec3(0.07f, 0.09f, 0.07f);
-	material_Refractive.specular = glm::vec3(0);
-	material_Refractive.shininess = 0;
-	material_Refractive.refracts = true;
-	material_Refractive.refractiveIndex = 1.2f;
-	material_Refractive.absorption = glm::vec3(0.5f, 0.1f, 0.2f); // green glass: absorbs red and blue
+	// Oak floor: textured, normal-mapped and slightly reflective
+	Material oakFloor;
+	oakFloor.texture = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_diff_2k.jpg");
+	oakFloor.normalMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_nor_gl_2k.jpg");
+	oakFloor.roughnessMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_rough_2k.jpg");
+	oakFloor.ambientOcclusionMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_ao_2k.jpg");
+	oakFloor.ambient = vec3(0.05f);
+	oakFloor.specular = vec3(0.2f);
+	oakFloor.shininess = 40.0f;
+	oakFloor.reflection = 0.12f;
+	oakFloor.textureScaling = glm::vec2(0.2f);
 
-	Material material_reflecting;
-	material_reflecting.diffuse = glm::vec3(0.2f, 0.2f, 1.0f);
-	material_reflecting.ambient = glm::vec3(0.07f, 0.07f, 0.01f);
-	material_reflecting.specular = glm::vec3(1.0f);
-	material_reflecting.shininess = 70.0;
-	material_reflecting.reflection = 1.0f;
-
-	Material planeColorWhitish;
-	planeColorWhitish.diffuse = glm::vec3(0.8f, 0.8f, 0.8f);
-	planeColorWhitish.ambient = glm::vec3(0.01f);
-	planeColorWhitish.specular = glm::vec3(0.1f);
-	planeColorWhitish.shininess = 20.0;
-
-	Material planeColorRed;
-	planeColorRed.diffuse = glm::vec3(0.6f, 0.25f, 0.25f);
-	planeColorRed.ambient = glm::vec3(0.1f, 0.0f, 0.0f);
-	planeColorRed.specular = glm::vec3(0.2f);
-	planeColorRed.shininess = 20.0;
-
-	Material planeColorGreen;
-	planeColorGreen.diffuse = glm::vec3(0.05f, 0.8f, 0.05f);
-	planeColorGreen.ambient = glm::vec3(0.0f, 0.1f, 0.0f);
-	planeColorGreen.specular = glm::vec3(0.2);
-	planeColorGreen.shininess = 20.0;
-
-	Material planeColorBlack;
-	planeColorBlack.diffuse = glm::vec3(0.0f, 0.0f, 0.0f);
-	planeColorBlack.ambient = vec3(2.0f);
-	planeColorBlack.specular = glm::vec3(0.0f);
-	planeColorBlack.shininess = 0.0;
-
-	Material planeColorBlue;
-	planeColorBlue.diffuse = glm::vec3(0.25f, 0.25f, 0.6f);
-	planeColorBlue.ambient = glm::vec3(0.0f, 0.0f, 0.1f);
-	planeColorBlue.specular = glm::vec3(0.2f);
-	planeColorBlue.shininess = 30.0;
-
-	Material yellowConeColor;
-	yellowConeColor.diffuse = glm::vec3(0.6f, 0.6f, 0.0f);
-	yellowConeColor.ambient = glm::vec3(0.1f, 0.1f, 0.0f);
-	yellowConeColor.specular = glm::vec3(0.8f);
-	yellowConeColor.shininess = 50;
-
-	Material greenConeColor;
-	greenConeColor.diffuse = glm::vec3(0.1f, 0.75f, 0.1f);
-	greenConeColor.ambient = glm::vec3(0.00f, 0.2f, 0.0f);
-	greenConeColor.specular = glm::vec3(0.05f);
-	greenConeColor.shininess = 10;
-
-	Material meshMaterial;
-	meshMaterial.diffuse = glm::vec3(0.8f, 0.8f, 0.8f);
-	meshMaterial.ambient = glm::vec3(0.05f, 0.05f, 0.05f);
-	meshMaterial.specular = glm::vec3(0.2f);
-	meshMaterial.shininess = 20.0f;
-
-	Material texturedMaterial;
-	texturedMaterial.texture = new ImageReader("./textures/cobblestone/diffuse.jpg");
-	texturedMaterial.normalMap = new ImageReader("./textures/cobblestone/normal.jpg");
-	texturedMaterial.roughnessMap = new ImageReader("./textures/cobblestone/rough.jpg");
-	texturedMaterial.ambientOcclusionMap = new ImageReader("./textures/cobblestone/ao.jpg");
-	texturedMaterial.ambient = vec3(0.05f);
-	texturedMaterial.specular = glm::vec3(0.05f);
-	texturedMaterial.shininess = 30.0f;
-	texturedMaterial.textureScaling = glm::vec2(2.0f);
+	Material marble;
+	marble.texture = new ImageReader("./textures/marble/textures/marble_tiles_diff_2k.jpg");
+	marble.normalMap = new ImageReader("./textures/marble/textures/marble_tiles_nor_gl_2k.jpg");
+	marble.roughnessMap = new ImageReader("./textures/marble/textures/marble_tiles_rough_2k.jpg");
+	marble.ambient = vec3(0.05f);
+	marble.specular = vec3(0.4f);
+	marble.shininess = 60.0f;
+	marble.textureScaling = glm::vec2(3.0f, 2.0f);
 
 	Material earthTexture;
-	earthTexture.texture = new ImageReader("./textures/earth.jpg");
+	earthTexture.texture = new ImageReader("./textures/other/earth.jpg");
 	earthTexture.ambient = vec3(0.05f);
 	earthTexture.specular = vec3(0.3f);
 	earthTexture.shininess = 30.0f;
 
-	// Polished tile floor: textured and slightly reflective
-	Material tileFloor;
-	tileFloor.texture = new ImageReader("./textures/tile072/Tiles_072_basecolor.png");
-	tileFloor.normalMap = new ImageReader("./textures/tile072/Tiles_072_normal.png");
-	tileFloor.roughnessMap =new ImageReader("./textures/tile072/Tiles_072_roughness.png");
-	tileFloor.ambientOcclusionMap = new ImageReader("./textures/tile072/Tiles_072_ambientOcclusion.png");
-	tileFloor.ambient = vec3(0.05f);
-	tileFloor.specular = vec3(0.3f);
-	tileFloor.shininess = 40.0f;
-	tileFloor.reflection = 0.25f;
-	tileFloor.textureScaling = glm::vec2(0.25f);
-
-	// Brushed metal: textured, roughness-mapped and partially reflective
-	Material metal;
-	metal.texture = new ImageReader("./textures/metalDiffuse.jpg");
-	metal.roughnessMap = new ImageReader("./textures/metalRoughness.hdr");
-	metal.ambient = vec3(0.05f);
-	metal.specular = vec3(0.9f);
-	metal.shininess = 60.0f;
-	metal.reflection = 0.35f;
-	metal.textureScaling = glm::vec2(2.0f);
-
 	Material pebbles;
-	pebbles.texture = new ImageReader("./textures/pebbelsDiffuse.jpg");
-	pebbles.normalMap = new ImageReader("./textures/pebbelsNormals.jpg");
-	pebbles.ambient =vec3(0.05f);
+	pebbles.texture = new ImageReader("./textures/other/pebbelsDiffuse.jpg");
+	pebbles.normalMap = new ImageReader("./textures/other/pebbelsNormals.jpg");
+	pebbles.ambient = vec3(0.05f);
 	pebbles.specular = vec3(0.2f);
 	pebbles.shininess = 20.0f;
 	pebbles.textureScaling = glm::vec2(2.0f);
 
+	Material mirror;
+	mirror.diffuse = glm::vec3(0.0f);
+	mirror.specular = glm::vec3(1.0f);
+	mirror.shininess = 100.0f;
+	mirror.reflection = 1.0f;
+
+	// Polished metal for the dragon: mostly reflection, with a warm tint from the diffuse part
+	Material bronze;
+	bronze.diffuse = glm::vec3(0.75f, 0.45f, 0.15f);
+	bronze.ambient = glm::vec3(0.08f, 0.05f, 0.02f);
+	bronze.specular = glm::vec3(1.0f, 0.8f, 0.5f);
+	bronze.shininess = 80.0f;
+	bronze.reflection = 0.55f;
+
+	// Glazed ceramic for the teapot
+	Material ceramic;
+	ceramic.diffuse = glm::vec3(0.7f, 0.08f, 0.08f);
+	ceramic.ambient = glm::vec3(0.07f, 0.01f, 0.01f);
+	ceramic.specular = glm::vec3(0.9f);
+	ceramic.shininess = 120.0f;
+	ceramic.reflection = 0.15f;
+
+	// Matte plaster for the statue
+	Material plaster;
+	plaster.diffuse = glm::vec3(0.85f, 0.83f, 0.78f);
+	plaster.ambient = glm::vec3(0.08f);
+	plaster.specular = glm::vec3(0.1f);
+	plaster.shininess = 10.0f;
+
 	// Coloured glass: absorption is what the glass removes per unit distance
-	Material redGlass;
-	redGlass.diffuse = glm::vec3(0.0f);
-	redGlass.specular = glm::vec3(0.6f);
-	redGlass.shininess = 120.0f;
-	redGlass.refracts = true;
-	redGlass.refractiveIndex = 1.5f;
-	redGlass.absorption = glm::vec3(0.05f, 0.7f, 0.7f);
+	Material greenGlass;
+	greenGlass.diffuse = glm::vec3(0.0f);
+	greenGlass.specular = glm::vec3(0.6f);
+	greenGlass.shininess = 120.0f;
+	greenGlass.refracts = true;
+	greenGlass.refractiveIndex = 1.5f;
+	greenGlass.absorption = glm::vec3(0.5f, 0.08f, 0.4f);
 
 	Material blueGlass;
 	blueGlass.diffuse = glm::vec3(0.0f);
@@ -1324,134 +1367,82 @@ void sceneDefinition(glm::vec3 camera_origin)
 	blueGlass.shininess = 120.0f;
 	blueGlass.refracts = true;
 	blueGlass.refractiveIndex = 1.5f;
-	blueGlass.absorption = glm::vec3(0.7f, 0.35f, 0.05f);
+	blueGlass.absorption = glm::vec3(0.9f, 0.35f, 0.05f);
 
-	Material amberGlass;
-	amberGlass.diffuse = glm::vec3(0.0f);
-	amberGlass.specular = glm::vec3(0.6f);
-	amberGlass.shininess = 120.0f;
-	amberGlass.refracts = true;
-	amberGlass.refractiveIndex = 1.5f;
-	amberGlass.absorption = glm::vec3(0.05f, 0.3f, 1.0f);
+	// ---------- Environment and floor ----------
 
-	Material clearGlass;
-	clearGlass.diffuse = glm::vec3(0.0f);
-	clearGlass.specular = glm::vec3(0.6f);
-	clearGlass.shininess = 120.0f;
-	clearGlass.refracts = true;
-	clearGlass.refractiveIndex = 1.5f;
-	clearGlass.absorption = glm::vec3(0.02f);
+	// Rays that leave the scene see this image (CC0, polyhaven.com)
+	environmentMap = new ImageReader("./textures/environment/cowboy_town_saloon_2k.hdr");
 
-	// Absorbing medium without a surface: index 1 so rays pass straight through and are only attenuated
-	Material smoke;
-	smoke.diffuse = glm::vec3(0.0f);
-	smoke.specular = glm::vec3(0.6f);
-	smoke.shininess = 120.0f;
-	smoke.refracts = true;
-	smoke.refractiveIndex = 1.0f;
-	smoke.absorption = glm::vec3(0.4f, 0.37f, 0.33f);
-	smoke.specular = glm::vec3(0.0f);
+	objects.push_back(new Plane(glm::vec3(0, 1, 0), glm::vec3(0, floorY, 0), oakFloor));
 
-	// Opaque colours for the ring of spheres
-	Material ringYellow;
-	ringYellow.diffuse = glm::vec3(0.9f, 0.8f, 0.1f);
-	ringYellow.ambient = ringYellow.diffuse * 0.1f;
-	ringYellow.specular = glm::vec3(0.6f);
-	ringYellow.shininess = 40.0f;
+	// ---------- Objects ----------
 
-	Material ringCyan;
-	ringCyan.diffuse = glm::vec3(0.1f, 0.8f, 0.8f);
-	ringCyan.ambient = ringCyan.diffuse * 0.1f;
-	ringCyan.specular = glm::vec3(0.6f);
-	ringCyan.shininess = 40.0f;
+	// The mesh files come in arbitrary units and positions, so every mesh is scaled, turned
+	// and moved into its place on the floor
 
-	Material ringMagenta;
-	ringMagenta.diffuse = glm::vec3(0.8f, 0.2f, 0.8f);
-	ringMagenta.ambient = ringMagenta.diffuse * 0.1f;
-	ringMagenta.specular = glm::vec3(0.6f);
-	ringMagenta.shininess = 40.0f;
+	// Centrepiece: polished bronze dragon, shows the environment in its reflections
+	Mesh *dragon = new Mesh("./meshes/xyzrgb_dragon.obj", bronze);
+	dragon->transform(
+		glm::translate(glm::mat4(1.0f), glm::vec3(0.3699543f, 0.6405812f, 14.42798f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(0.05801723f)));
+	objects.push_back(dragon);
 
-	const float floorY = -3.0f;
+	// Coloured glass with varying thickness: thin ears are pale, the body is dark
+	Mesh *bunny = new Mesh("./meshes/stanford-bunny.obj", greenGlass);
+	bunny->transform(
+		glm::translate(glm::mat4(1.0f), glm::vec3(-5.392822f, -3.769456f, 8.464148f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(23.32603f)) *
+		glm::rotate(glm::mat4(1.0f), glm::radians(180.0f), glm::vec3(0, 1, 0)));
+	objects.push_back(bunny);
 
-	// Room: bigger box so that objects can be placed further from the camera
-	glm::vec3 boxPoints[] = {
-		glm::vec3(0, 0, -100),
-		glm::vec3(0, 0, 42),
-		glm::vec3(-19, 0, 0),
-		glm::vec3(19, 0, 0),
-		glm::vec3(0, floorY, 0),
-		glm::vec3(0, 27, 0)};
+	// Glazed teapot
+	Mesh *teapot = new Mesh("./meshes/teapot.obj", ceramic);
+	teapot->transform(
+		glm::translate(glm::mat4(1.0f), glm::vec3(4.834667f, -3.0f, 8.5f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(0.7619048f)));
+	objects.push_back(teapot);
 
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[0]), boxPoints[0], planeColorBlue));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[1]), boxPoints[1], planeColorGreen));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[2]), boxPoints[2], planeColorRed));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[3]), boxPoints[3], planeColorBlue));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[4]), boxPoints[4], tileFloor));
-	objects.push_back(new Plane(glm::vec3(camera_origin - boxPoints[5]), boxPoints[5], planeColorBlack));
+	// Plaster statue at the back
+	// (the file has z as its up axis, so it is first turned upright)
+	Mesh *statue = new Mesh("./meshes/lucy.obj", plaster);
+	statue->transform(
+		glm::translate(glm::mat4(1.0f), glm::vec3(-13.82606f, 0.7933989f, 21.23908f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(0.00626087f)) *
+		glm::rotate(glm::mat4(1.0f), glm::radians(-90.0f), glm::vec3(1, 0, 0)));
+	objects.push_back(statue);
 
-	// Centrepiece: big mirror sphere surrounded by a ring of small spheres,
-	// alternating opaque colours and coloured glass
-	const glm::vec3 ringCenter(0.0f, floorY, 24.0f);
-	objects.push_back(new Sphere(4.0f, ringCenter + glm::vec3(0, 4.0f, 0), material_reflecting));
-
-	Material ringMaterials[] = {
-		red_specular, amberGlass,
-		ringYellow, blueGlass,
-		ringCyan, redGlass,
-		ringMagenta, clearGlass};
-	const int ringCount = 8;
-	const float ringRadius = 7.5f;
-	const float ringSphereRadius = 1.0f;
-	for (int k = 0; k < ringCount; k++)
-	{
-		float angle = (k + 0.5f) * M_TWO_PI / ringCount;
-		glm::vec3 position = ringCenter + glm::vec3(ringRadius * cos(angle), ringSphereRadius, ringRadius * sin(angle));
-		objects.push_back(new Sphere(ringSphereRadius, position, ringMaterials[k]));
-	}
-
-	// Absorption vs thickness: same glass, growing radius -> darker and more saturated
-	float rowRadii[] = {0.5f, 0.9f, 1.4f, 2.0f};
-	glm::vec2 rowPositions[] = {{-2.2f, 7.0f}, {-3.9f, 8.0f}, {-6.4f, 9.5f}, {-10.0f, 11.5f}};
+	// Absorbing medium: four spheres of exactly the same blue glass, only the size changes.
+	// The longer the path through the glass, the more light is absorbed (Beer-Lambert),
+	// so the spheres and their shadows get darker and more saturated from left to right.
+	float rowRadii[] = {0.35f, 0.6f, 0.85f, 1.1f};
+	float rowX[] = {-2.7f, -1.6f, -0.1f, 1.9f};
 	for (int k = 0; k < 4; k++)
 	{
-		objects.push_back(new Sphere(rowRadii[k], glm::vec3(rowPositions[k].x, floorY + rowRadii[k], rowPositions[k].y), material_Refractive));
+		objects.push_back(new Sphere(rowRadii[k], glm::vec3(rowX[k], floorY + rowRadii[k], 6.5f), blueGlass));
 	}
 
-	// Coloured glass cluster: spheres overlap in view, so colours filter each other
-	// and their tinted shadows mix on the floor
-	objects.push_back(new Sphere(1.5f, glm::vec3(4.5f, floorY + 1.5f, 8.0f), redGlass));
-	objects.push_back(new Sphere(1.5f, glm::vec3(7.5f, floorY + 1.5f, 11.0f), blueGlass));
-	objects.push_back(new Sphere(1.2f, glm::vec3(6.6f, floorY + 1.2f, 7.5f), amberGlass));
+	// Mirror sphere
+	objects.push_back(new Sphere(2.2f, glm::vec3(8.5f, floorY + 2.2f, 15.0f), mirror));
 
-	// Absorbing medium: a ball of smoke around a textured sphere, raised on a pedestal
-	// so it is visible above the glass spheres in front
+	// Normal-mapped pebble sphere on a marble pedestal
 	// (upright cone: the apex is moved to the given point, the base rests on the floor)
-	Cone *smokePedestal = new Cone(yellowConeColor);
-	smokePedestal->setTransformation(
-		glm::translate(glm::mat4(1.0f), glm::vec3(10.0f, 3.2f, 20.0f)) *
-		glm::scale(glm::mat4(1.0f), glm::vec3(1.6f, 3.2f - floorY, 1.6f)) *
+	Cone *pebblePedestal = new Cone(marble);
+	pebblePedestal->setTransformation(
+		glm::translate(glm::mat4(1.0f), glm::vec3(-13.0f, 1.0f, 18.0f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(1.5f, 1.0f - floorY, 1.5f)) *
 		glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
-	objects.push_back(smokePedestal);
-	objects.push_back(new Sphere(1.2f, glm::vec3(10.0f, 4.4f, 20.0f), pebbles));
-	objects.push_back(new Sphere(2.6f, glm::vec3(10.0f, 4.4f, 20.0f), smoke));
+	objects.push_back(pebblePedestal);
+	objects.push_back(new Sphere(1.1f, glm::vec3(-13.0f, 2.1f, 18.0f), pebbles));
 
-	// Brushed metal sphere on a pedestal
-	Cone *metalPedestal = new Cone(greenConeColor);
-	metalPedestal->setTransformation(
-		glm::translate(glm::mat4(1.0f), glm::vec3(-14.0f, 1.2f, 22.0f)) *
-		glm::scale(glm::mat4(1.0f), glm::vec3(1.6f, 1.2f - floorY, 1.6f)) *
-		glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
-	objects.push_back(metalPedestal);
-	objects.push_back(new Sphere(2.2f, glm::vec3(-14.0f, 3.4f, 22.0f), metal));
-
-	// Earth balanced on a cobblestone cone
-	Cone *earthCone = new Cone(texturedMaterial);
+	// Earth balanced on a normal-mapped marble cone
+	Cone *earthCone = new Cone(marble);
 	earthCone->setTransformation(
-		glm::translate(glm::mat4(1.0f), glm::vec3(-11.0f, 3.0f, 33.0f)) *
-		glm::scale(glm::mat4(1.0f), glm::vec3(2.5f, 3.0f - floorY, 2.5f)) *
+		glm::translate(glm::mat4(1.0f), glm::vec3(11.5f, 3.0f, 24.0f)) *
+		glm::scale(glm::mat4(1.0f), glm::vec3(2.2f, 3.0f - floorY, 2.2f)) *
 		glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
 	objects.push_back(earthCone);
-	Sphere *earth = new Sphere(2.25f, glm::vec3(-11.0f, 5.25f, 33.0f), earthTexture);
+	Sphere *earth = new Sphere(2.25f, glm::vec3(11.5f, 5.25f, 24.0f), earthTexture);
 	earth->setTransformation(
 		glm::rotate(
 			glm::mat4(1.0f),
@@ -1459,27 +1450,19 @@ void sceneDefinition(glm::vec3 camera_origin)
 			glm::vec3(0.2, 0.8, 0)));
 	objects.push_back(earth);
 
-	// Tall cobblestone cone at the back
-	Cone *tallCone = new Cone(texturedMaterial);
-	tallCone->setTransformation(
-		glm::translate(glm::mat4(1.0f), glm::vec3(11.0f, 11.0f, 34.0f)) *
-		glm::scale(glm::mat4(1.0f), glm::vec3(3.0f, 11.0f - floorY, 3.0f)) *
-		glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
-	objects.push_back(tallCone);
-
-	// Lights
-	lights.push_back(new Light(glm::vec3(0, 20, 12), glm::vec3(7.0f)));
-	lights.push_back(new Light(glm::vec3(-10, 8, 2), glm::vec3(2.5f)));
-	lights.push_back(new Light(glm::vec3(10, 9, 28), glm::vec3(3.5f)));
+	// ---------- Lights ----------
+	lights.push_back(new Light(glm::vec3(-6, 14, 2), glm::vec3(6.0f)));
+	lights.push_back(new Light(glm::vec3(9, 8, 5), glm::vec3(3.0f)));
+	lights.push_back(new Light(glm::vec3(0, 12, 26), glm::vec3(3.0f)));
 }
 
 int main(int argc, const char *argv[])
 {
 
-	clock_t t = clock(); // variable for keeping the time of the rendering
+	auto startTime = std::chrono::steady_clock::now(); // variable for keeping the time of the rendering
 
-	int width = 1024;  // width of the image
-	int height = 800; // height of the image
+	int width = 3084;  // width of the image
+	int height = 2160; // height of the image
 	float fov = 90;	   // field of view
 
 	float distanceFromCamera = 1;
@@ -1496,27 +1479,41 @@ int main(int argc, const char *argv[])
 
 	Image image(width, height); // Create an image where we will store the result
 
-	for (int i = 0; i < width; i++)
-		for (int j = 0; j < height; j++)
-		{
+	// Render on all CPU cores: every thread keeps taking the next column that is not rendered yet.
+	// Pixels are independent and the scene is only read, so no locking is needed.
+	std::atomic<int> nextColumn(0);
+	auto renderColumns = [&]()
+	{
+		int i;
+		while ((i = nextColumn++) < width)
+			for (int j = 0; j < height; j++)
+			{
 
-			// Definition of the ray
-			float pointX = leftEdge + i * pixel_width + pixel_width / 2;
-			float pointY = topEdge - j * pixel_width - pixel_width / 2;
+				// Definition of the ray
+				float pointX = leftEdge + i * pixel_width + pixel_width / 2;
+				float pointY = topEdge - j * pixel_width - pixel_width / 2;
 
-			glm::vec3 pixel_center(pointX, pointY, viewport_center.z);
+				glm::vec3 pixel_center(pointX, pointY, viewport_center.z);
 
-			glm::vec3 direction = pixel_center - camera_origin;
-			direction = glm::normalize(direction);
-			Ray ray(camera_origin, direction); // ray traversal
+				glm::vec3 direction = pixel_center - camera_origin;
+				direction = glm::normalize(direction);
+				Ray ray(camera_origin, direction); // ray traversal
 
-			glm::vec3 color = toneMapping(trace_ray(ray));
-			image.setPixel(i, j, color);
-		}
+				glm::vec3 color = toneMapping(trace_ray(ray));
+				image.setPixel(i, j, color);
+			}
+	};
 
-	t = clock() - t;
-	cout << "It took " << ((float)t) / CLOCKS_PER_SEC << " seconds to render the image." << endl;
-	cout << "I could render at " << (float)CLOCKS_PER_SEC / ((float)t) << " frames per second." << endl;
+	unsigned int threadCount = max(1u, std::thread::hardware_concurrency());
+	vector<std::thread> threads;
+	for (unsigned int k = 0; k < threadCount; k++)
+		threads.emplace_back(renderColumns);
+	for (std::thread &thread : threads)
+		thread.join();
+
+	float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
+	cout << "It took " << seconds << " seconds to load the scene and render the image on " << threadCount << " threads." << endl;
+	cout << "I could render at " << 1.0f / seconds << " frames per second." << endl;
 
 	// Writing the final results of the rendering
 	if (argc == 2)
