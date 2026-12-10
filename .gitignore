@@ -57,3 +57,10 @@ callgrind.out.*
 perf.data*
 core
 vgcore.*
+
+# --- Mesh source archives (hundreds of MB; the .obj files are what the renderer loads) ---
+meshes/*.zip
+meshes/*.z[0-9][0-9]
+
+# Wavefront meshes share the .obj extension with compiler object files: keep them
+!meshes/*.obj
