@@ -1,6 +1,14 @@
 /**
 @file main.cpp
 */
+
+// Compiled without optimisation (plain "g++ main.cpp") the render takes 13 times longer: 23 minutes
+// instead of under 2. This switches the optimisation on for GCC even when -O2 is not on the command
+// line; "inline" is needed too, because without -O2 the compiler does not inline the small glm functions.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2,inline")
+#endif
+
 #define _USE_MATH_DEFINES
 #include <cmath>
 
@@ -39,6 +47,8 @@ Material air = []
 	return m;
 }();
 
+class Object;
+
 /**
  Class representing a single ray.
  */
@@ -49,6 +59,7 @@ public:
 	glm::vec3 direction; ///< Direction of the ray
 	int recursionDepth;
 	Material *comingFromMaterial = &air; // If there is from water to glass then this would be water. If it's air then it's empty
+	Object *ignoredObject = nullptr;	 ///< Object that this ray passes through without seeing it (the black hole that has just bent it)
 	/**
 	 Contructor of the ray
 	 @param origin Origin of the ray
@@ -64,8 +75,6 @@ public:
 	}
 };
 
-class Object;
-
 /**
  Structure representing the even of hitting an object
  */
@@ -77,6 +86,7 @@ struct Hit
 	float distance;			///< Distance from the origin of the ray to the intersection point
 	Object *object;			///< A pointer to the intersected object
 	glm::vec2 uv = glm::vec2(0.0f); ///< Texture coordinates at the intersection point, filled in by meshes
+	int face = -1;					///< Index of the triangle that was hit, filled in by meshes
 };
 
 glm::vec3 sampleTexture(ImageReader *texture, glm::vec2 uv)
@@ -88,6 +98,29 @@ glm::vec3 sampleTexture(ImageReader *texture, glm::vec2 uv)
 	int j = glm::clamp(int(uv.y * H), 0, H - 1);
 
 	return texture->getPixel(i, j);
+}
+
+/**
+ Normal mapping for surfaces that know in which directions their texture coordinates grow (meshes, boxes, boards)
+ @param normal Normal of the surface at the point
+ @param tangent Direction along the surface in which u grows (does not have to be normalized or exactly perpendicular to the normal)
+ @param bitangent Direction along the surface in which v grows
+ @return The normal read from the map, in the space of the scene
+ */
+glm::vec3 applyNormalMap(ImageReader *normalMap, glm::vec2 uv, glm::vec3 normal, glm::vec3 tangent, glm::vec3 bitangent)
+{
+	// Make the tangent perpendicular to the normal and rebuild the bitangent from the two,
+	// on the same side as the given one
+	glm::vec3 T = tangent - glm::dot(tangent, normal) * normal;
+	if (glm::dot(T, T) < 1e-20f)
+		return normal;
+	T = glm::normalize(T);
+	glm::vec3 B = glm::cross(normal, T);
+	if (glm::dot(B, bitangent) < 0.0f)
+		B = -B;
+
+	glm::vec3 n = 2.0f * sampleTexture(normalMap, uv) - 1.0f;
+	return glm::normalize(n.x * T + n.y * B + n.z * normal);
 }
 
 /**
@@ -112,6 +145,15 @@ public:
 	virtual glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
 	{
 		return hit.normal;
+	}
+
+	/**
+	 Objects that bend light instead of having a surface (the black hole) return true here
+	 and give the colour that is seen along the ray after bending it
+	 */
+	virtual bool bendRay(const Ray &ray, glm::vec3 &color)
+	{
+		return false;
 	}
 
 	/** Function that returns the material struct of the object*/
@@ -878,6 +920,7 @@ private:
 		closest_hit.object = this;
 		closest_hit.distance = t;
 		closest_hit.intersection = ray.origin + t * ray.direction;
+		closest_hit.face = f_idx;
 
 		if (!faces_n.empty())
 		{
@@ -1021,6 +1064,40 @@ public:
 	{
 		return hit.uv;
 	}
+
+	/**
+	 Directions in which u and v grow across a triangle. Along the edges of the triangle both the
+	 position and the texture coordinates change linearly, which gives two equations per direction:
+	 edge1 = du1 * T + dv1 * B and edge2 = du2 * T + dv2 * B
+	 @return false if the mesh has no texture coordinates or the triangle is degenerate in the texture
+	 */
+	bool getFaceTangents(int face, glm::vec3 &tangent, glm::vec3 &bitangent) const
+	{
+		if (faces_t.empty() || face < 0)
+			return false;
+
+		glm::vec3 edge1 = vertices[faces[face].y] - vertices[faces[face].x];
+		glm::vec3 edge2 = vertices[faces[face].z] - vertices[faces[face].x];
+		glm::vec2 uv1 = uvs[faces_t[face].y] - uvs[faces_t[face].x];
+		glm::vec2 uv2 = uvs[faces_t[face].z] - uvs[faces_t[face].x];
+
+		float determinant = uv1.x * uv2.y - uv2.x * uv1.y;
+		if (abs(determinant) < 1e-14f)
+			return false;
+
+		tangent = (edge1 * uv2.y - edge2 * uv1.y) / determinant;
+		bitangent = (edge2 * uv1.x - edge1 * uv2.x) / determinant;
+		return true;
+	}
+
+	/** Normal mapping on a mesh: needs texture coordinates in the file */
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		glm::vec3 tangent, bitangent;
+		if (material.normalMap == nullptr || !getFaceTangents(hit.face, tangent, bitangent))
+			return hit.normal;
+		return applyNormalMap(material.normalMap, uv, hit.normal, tangent, bitangent);
+	}
 };
 
 /**
@@ -1036,6 +1113,10 @@ public:
 		color = glm::vec3(1.0);
 	}
 	float radius = 0.0f; ///< Size of the light source: 0 is a point light (hard shadows), bigger gives softer shadows
+	/// How quickly the light gets weaker with distance: the distance is multiplied by this number before
+	/// the attenuation is computed. 0 is a star so far away that everything in the scene is practically
+	/// at the same distance from it; values above 1 give a small lamp that only lights its surroundings
+	float falloff = 1.0f;
 	Light(glm::vec3 position, glm::vec3 color) : position(position), color(color)
 	{
 	}
@@ -1052,7 +1133,7 @@ public:
  With 1 the renderer shoots one ray through the pixel centre and lights are points, as before.
  Render time grows with the square of this number.
  */
-const int SAMPLES_PER_AXIS = 3;
+int SAMPLES_PER_AXIS = 3;
 
 /// Random numbers: one generator per thread, so that threads do not share state
 std::atomic<unsigned int> randomSeedCounter(1);
@@ -1118,6 +1199,8 @@ float environmentRotation = 0.0f;	   ///< Rotation of the environment around the
 /// with one ray per pixel, their reflections in finely detailed surfaces show up as isolated white pixels.
 /// 1.0 is what the final image can display anyway, so the directly visible background does not change.
 float environmentMaxValue = 1.0f;
+/// Rotation applied to a direction before the lookup, to turn the environment any way (tilts the band of the Milky Way)
+glm::mat3 environmentOrientation(1.0f);
 
 /**
  * Looks up the environment map in a given direction, with bilinear filtering
@@ -1129,7 +1212,7 @@ glm::vec3 sampleEnvironment(glm::vec3 direction)
 	if (environmentMap == nullptr)
 		return glm::vec3(0.0f);
 
-	direction = glm::normalize(direction);
+	direction = environmentOrientation * glm::normalize(direction);
 
 	// Longitude around the y axis (+z in the centre of the image) and latitude (v = 0 at the bottom)
 	float u = atan2(direction.x, direction.z) * M_1_TWO_PI + 0.5f + environmentRotation;
@@ -1261,7 +1344,7 @@ glm::vec3 marbleColor(glm::vec3 point, const Material &material)
 	float stripes = sin((p.x + 0.6f * p.y + 0.3f * p.z) * (float)M_PI + 6.0f * perlin.turbulence(p, 5));
 	float t = 0.5f + 0.5f * stripes;
 	// Keep the veins thin: most of the stone has the base colour
-	t = pow(t, 0.35f);
+	t = pow(t, material.noiseVeins);
 	return glm::mix(material.noiseColor, material.diffuse, t);
 }
 
@@ -1287,6 +1370,436 @@ glm::vec3 noiseBumpNormal(glm::vec3 point, glm::vec3 normal, const Material &mat
 	return glm::normalize(normal - material.noiseBump * slope);
 }
 
+// Defined further down; the black hole needs them to continue a ray after bending it
+Hit findClosestHit(const Ray &ray);
+glm::vec3 shade(Ray ray, Hit closest_hit);
+glm::vec3 trace_ray(Ray ray);
+
+/**
+ Box: the cube [-1, 1]^3 in its own space, placed in the scene by its transformation matrix
+ (scaling gives its size, then rotation and translation)
+ */
+class Box : public Object
+{
+private:
+	/** Axes of the box (in its own space) along which u and v grow on the side that contains the point */
+	void sideAxes(glm::vec3 local, int &uAxis, int &vAxis)
+	{
+		glm::vec3 a = glm::abs(local);
+		if (a.x >= a.y && a.x >= a.z)
+		{
+			uAxis = 2;
+			vAxis = 1;
+		}
+		else if (a.y >= a.z)
+		{
+			uAxis = 0;
+			vAxis = 2;
+		}
+		else
+		{
+			uAxis = 0;
+			vAxis = 1;
+		}
+	}
+
+public:
+	Box(Material material, glm::mat4 matrix)
+	{
+		this->material = material;
+		setTransformation(matrix);
+	}
+
+	Hit intersect(Ray ray)
+	{
+		Hit hit;
+		hit.hit = false;
+
+		// The ray in the space of the box. The direction is not normalized there, so the
+		// ray parameter t is the same distance as in the scene
+		glm::vec3 origin = inverseTransformationMatrix * glm::vec4(ray.origin, 1.0f);
+		glm::vec3 direction = inverseTransformationMatrix * glm::vec4(ray.direction, 0.0f);
+
+		// Slab test: the ray is inside the box between its last entry and its first exit
+		float tEnter = -INFINITY, tExit = INFINITY;
+		int enterAxis = 0, exitAxis = 0;
+		for (int axis = 0; axis < 3; axis++)
+		{
+			float t0 = (-1.0f - origin[axis]) / direction[axis];
+			float t1 = (1.0f - origin[axis]) / direction[axis];
+			if (t0 > t1)
+				swap(t0, t1);
+			if (t0 > tEnter)
+			{
+				tEnter = t0;
+				enterAxis = axis;
+			}
+			if (t1 < tExit)
+			{
+				tExit = t1;
+				exitAxis = axis;
+			}
+		}
+		if (!(tEnter <= tExit) || tExit < 1e-4f)
+			return hit;
+
+		float t = tEnter;
+		int axis = enterAxis;
+		if (t < 1e-4f) // the ray starts inside the box: it hits the wall through which it leaves
+		{
+			t = tExit;
+			axis = exitAxis;
+		}
+
+		glm::vec3 local = origin + t * direction;
+		glm::vec3 normal(0.0f);
+		normal[axis] = local[axis] > 0.0f ? 1.0f : -1.0f;
+
+		hit.hit = true;
+		hit.object = this;
+		hit.distance = t;
+		hit.intersection = ray.origin + t * ray.direction;
+		hit.normal = glm::normalize(glm::vec3(normalMatrix * glm::vec4(normal, 0.0f)));
+		return hit;
+	}
+
+	// Flat projection on the side that was hit, measured in scene units so that the
+	// texture is not stretched when the box is not a cube
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		glm::vec3 local = inverseTransformationMatrix * glm::vec4(hit.intersection, 1.0f);
+		int uAxis, vAxis;
+		sideAxes(local, uAxis, vAxis);
+		return glm::vec2(local[uAxis] * glm::length(glm::vec3(transformationMatrix[uAxis])),
+						 local[vAxis] * glm::length(glm::vec3(transformationMatrix[vAxis]))) *
+			   0.5f;
+	}
+
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		if (material.normalMap == nullptr)
+			return hit.normal;
+
+		glm::vec3 local = inverseTransformationMatrix * glm::vec4(hit.intersection, 1.0f);
+		int uAxis, vAxis;
+		sideAxes(local, uAxis, vAxis);
+		return applyNormalMap(material.normalMap, uv, hit.normal,
+							  glm::vec3(transformationMatrix[uAxis]), glm::vec3(transformationMatrix[vAxis]));
+	}
+};
+
+/**
+ The squares of one colour of a chessboard. In its own space the board is the square
+ [-4, 4] x [-4, 4] of the plane y = 0, made of 8 x 8 unit squares. One object holds only the
+ squares of one colour, so two of them with different materials make the whole board.
+ */
+class CheckerSquares : public Object
+{
+private:
+	int parity; ///< 0: the squares where column + row is even (the corner square a1 is one of them), 1: the others
+
+public:
+	CheckerSquares(int parity, Material material, glm::mat4 matrix) : parity(parity)
+	{
+		this->material = material;
+		setTransformation(matrix);
+	}
+
+	Hit intersect(Ray ray)
+	{
+		Hit hit;
+		hit.hit = false;
+
+		glm::vec3 origin = inverseTransformationMatrix * glm::vec4(ray.origin, 1.0f);
+		glm::vec3 direction = inverseTransformationMatrix * glm::vec4(ray.direction, 0.0f);
+
+		if (abs(direction.y) < 1e-9f)
+			return hit;
+		float t = -origin.y / direction.y;
+		if (t < 1e-4f)
+			return hit;
+
+		glm::vec3 local = origin + t * direction;
+		if (abs(local.x) >= 4.0f || abs(local.z) >= 4.0f)
+			return hit;
+
+		int column = (int)floor(local.x + 4.0f);
+		int row = (int)floor(local.z + 4.0f);
+		if (((column + row) & 1) != parity)
+			return hit;
+
+		hit.hit = true;
+		hit.object = this;
+		hit.distance = t;
+		hit.intersection = ray.origin + t * ray.direction;
+		hit.normal = glm::normalize(glm::vec3(normalMatrix * glm::vec4(0.0f, 1.0f, 0.0f, 0.0f)));
+		return hit;
+	}
+
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		glm::vec3 local = inverseTransformationMatrix * glm::vec4(hit.intersection, 1.0f);
+		return glm::vec2((local.x + 4.0f) / 8.0f, (local.z + 4.0f) / 8.0f);
+	}
+
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		if (material.normalMap == nullptr)
+			return hit.normal;
+		// u grows along the x axis of the board and v along its z axis
+		return applyNormalMap(material.normalMap, uv, hit.normal,
+							  glm::vec3(transformationMatrix[0]), glm::vec3(transformationMatrix[2]));
+	}
+};
+
+/** Streaks of the gas disc around the black hole: Perlin turbulence stretched around the disc */
+float discStreaks(float u, float angle)
+{
+	// The angle enters through its cosine and sine, so the pattern has no seam. The radial direction
+	// is sampled much faster than the angular one, which stretches the features into arcs
+	glm::vec3 p(u * 9.0f, cos(angle) * 1.6f, sin(angle) * 1.6f);
+	return perlin.turbulence(p, 4);
+}
+
+/** How solid the gas disc is at a point (0..1): it fades out at both edges and is patchy in between */
+float discOpacity(float u, float angle)
+{
+	float edges = glm::smoothstep(0.0f, 0.05f, u) * (1.0f - glm::smoothstep(0.45f, 1.0f, u));
+	return glm::clamp(edges * (0.85f + 1.6f * discStreaks(u, angle)), 0.0f, 1.0f);
+}
+
+/** Light given off by the gas disc: white-hot next to the hole, orange further out, dark red at the rim */
+glm::vec3 discEmission(float u, float angle)
+{
+	glm::vec3 hot(1.0f, 0.93f, 0.8f), warm(1.0f, 0.5f, 0.12f), cool(0.45f, 0.08f, 0.02f);
+	glm::vec3 color = u < 0.35f ? glm::mix(hot, warm, u / 0.35f) : glm::mix(warm, cool, (u - 0.35f) / 0.65f);
+	float brightness = pow(1.0f - u, 1.5f) * (0.5f + 1.2f * discStreaks(u * 1.7f + 3.0f, angle));
+	// The gas turns around the hole: the side that moves towards the viewer looks brighter than the other
+	brightness *= 1.0f + 0.55f * cos(angle);
+	return color * brightness;
+}
+
+/**
+ Flat ring. In its own space it lies in the plane y = 0, between the radii `innerRadius` and 1.
+ u runs from the inner to the outer edge, v goes around the ring.
+ Transparency (the material's opacityMap, or the noise of the gas disc) is stochastic: a ray passes
+ through with probability 1 - opacity. With several samples per pixel this averages to a partly
+ transparent ring. Shadow rays get the same treatment, so the shadow of the ring is partly transparent too.
+ */
+class Ring : public Object
+{
+private:
+	float innerRadius;
+
+public:
+	Ring(float innerRadius, Material material, glm::mat4 matrix) : innerRadius(innerRadius)
+	{
+		this->material = material;
+		setTransformation(matrix);
+	}
+
+	Hit intersect(Ray ray)
+	{
+		Hit hit;
+		hit.hit = false;
+
+		glm::vec3 origin = inverseTransformationMatrix * glm::vec4(ray.origin, 1.0f);
+		glm::vec3 direction = inverseTransformationMatrix * glm::vec4(ray.direction, 0.0f);
+
+		if (abs(direction.y) < 1e-12f)
+			return hit;
+		float t = -origin.y / direction.y;
+		if (t < 1e-4f)
+			return hit;
+
+		glm::vec3 local = origin + t * direction;
+		float radius = glm::length(glm::vec2(local.x, local.z));
+		if (radius > 1.0f || radius < innerRadius)
+			return hit;
+
+		float u = (radius - innerRadius) / (1.0f - innerRadius);
+		float opacity = 1.0f;
+		if (material.opacityMap != nullptr)
+			opacity = sampleTexture(material.opacityMap, glm::vec2(u, 0.5f)).r;
+		if (material.noiseDisc)
+			opacity = discOpacity(u, atan2(local.z, local.x));
+		if (opacity < 1.0f && randomFloat() >= opacity)
+			return hit;
+
+		// The ring is seen from both sides: the normal points to the side the ray comes from
+		glm::vec3 normal(0.0f, direction.y > 0.0f ? -1.0f : 1.0f, 0.0f);
+
+		hit.hit = true;
+		hit.object = this;
+		hit.distance = t;
+		hit.intersection = ray.origin + t * ray.direction;
+		hit.normal = glm::normalize(glm::vec3(normalMatrix * glm::vec4(normal, 0.0f)));
+		return hit;
+	}
+
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		glm::vec3 local = inverseTransformationMatrix * glm::vec4(hit.intersection, 1.0f);
+		float radius = glm::length(glm::vec2(local.x, local.z));
+		float angle = atan2(local.z, local.x);
+		if (angle < 0.0f)
+			angle += M_TWO_PI;
+		float u = glm::clamp((radius - innerRadius) / (1.0f - innerRadius), 0.0f, 0.999f);
+		return glm::vec2(u, glm::min(angle * (float)M_1_TWO_PI, 0.999f));
+	}
+};
+
+/**
+ A placed copy of a mesh. The mesh keeps its triangles and its tree; the instance only adds a
+ transformation and a material. The same mesh can then appear many times (all the pawns, all the
+ rocks) without being loaded or stored again. A ray is moved into the space of the mesh, intersected
+ there, and the hit is moved back into the scene.
+ */
+class MeshInstance : public Object
+{
+private:
+	Mesh *mesh;
+
+public:
+	MeshInstance(Mesh *mesh, Material material, glm::mat4 matrix) : mesh(mesh)
+	{
+		this->material = material;
+		setTransformation(matrix);
+	}
+
+	Hit intersect(Ray ray)
+	{
+		// The direction is not normalized in the space of the mesh, so the ray parameter
+		// (hit.distance) is the same distance as in the scene
+		Ray localRay(glm::vec3(inverseTransformationMatrix * glm::vec4(ray.origin, 1.0f)),
+					 glm::vec3(inverseTransformationMatrix * glm::vec4(ray.direction, 0.0f)));
+		Hit hit = mesh->intersect(localRay);
+		if (hit.hit)
+		{
+			hit.object = this;
+			hit.intersection = ray.origin + hit.distance * ray.direction;
+			hit.normal = glm::normalize(glm::vec3(normalMatrix * glm::vec4(hit.normal, 0.0f)));
+		}
+		return hit;
+	}
+
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		return hit.uv;
+	}
+
+	glm::vec3 getMappedNormal(Hit hit, glm::vec2 uv)
+	{
+		glm::vec3 tangent, bitangent;
+		if (material.normalMap == nullptr || !mesh->getFaceTangents(hit.face, tangent, bitangent))
+			return hit.normal;
+
+		// The tangents are directions on the surface of the mesh: they move into the scene like its edges
+		tangent = glm::vec3(transformationMatrix * glm::vec4(tangent, 0.0f));
+		bitangent = glm::vec3(transformationMatrix * glm::vec4(bitangent, 0.0f));
+		return applyNormalMap(material.normalMap, uv, hit.normal, tangent, bitangent);
+	}
+};
+
+/**
+ Black hole. Light that passes a heavy mass is bent towards it. An exact renderer would follow the
+ curved path step by step; here every ray is bent once, at the point where it passes closest to the hole:
+ - a ray that passes closer than the shadow radius falls in, and the pixel is black
+ - any other ray turns towards the hole by the angle 2 * rs / b, the formula for weak bending
+   (rs = Schwarzschild radius, b = closest distance). The angle is faded smoothly to zero at the edge
+   of the sphere of influence, so that sphere leaves no visible seam in the stars behind it.
+ The object itself is only the sphere of influence: rays that enter it are bent by bendRay().
+ */
+class GravityLens : public Object
+{
+private:
+	glm::vec3 center;
+	float schwarzschildRadius;
+	float influenceRadius;
+
+public:
+	glm::vec3 photonRingColor = glm::vec3(1.3f, 0.9f, 0.55f); ///< Glow of the thin ring of light just outside the shadow
+
+	GravityLens(glm::vec3 center, float schwarzschildRadius, float influenceRadius)
+		: center(center), schwarzschildRadius(schwarzschildRadius), influenceRadius(influenceRadius)
+	{
+		material.castsShadow = false;
+	}
+
+	/** Point where a ray coming from outside enters the sphere of influence */
+	Hit intersect(Ray ray)
+	{
+		Hit hit;
+		hit.hit = false;
+
+		glm::vec3 toOrigin = ray.origin - center;
+		float b = glm::dot(toOrigin, ray.direction);
+		float c = glm::dot(toOrigin, toOrigin) - influenceRadius * influenceRadius;
+		if (c <= 0.0f) // rays that start inside are left alone
+			return hit;
+		float delta = b * b - c;
+		if (delta < 0.0f)
+			return hit;
+		float t = -b - sqrt(delta);
+		if (t <= 0.0f)
+			return hit;
+
+		hit.hit = true;
+		hit.object = this;
+		hit.distance = t;
+		hit.intersection = ray.origin + t * ray.direction;
+		hit.normal = glm::normalize(hit.intersection - center);
+		return hit;
+	}
+
+	glm::vec2 getUVCoordinates(Hit hit)
+	{
+		return glm::vec2(0.0f);
+	}
+
+	bool bendRay(const Ray &ray, glm::vec3 &color)
+	{
+		// The same ray, but one that no longer sees the sphere of influence
+		Ray straight(ray.origin, ray.direction, ray.recursionDepth);
+		straight.comingFromMaterial = ray.comingFromMaterial;
+		straight.ignoredObject = this;
+
+		// Whatever the ray meets before its closest point to the hole is seen as usual
+		// (the near half of the gas disc passes in front of the hole)
+		float closestApproach = glm::dot(center - ray.origin, ray.direction);
+		Hit front = findClosestHit(straight);
+		if (front.hit && front.distance < closestApproach)
+		{
+			color = shade(straight, front);
+			return true;
+		}
+
+		glm::vec3 nearest = ray.origin + closestApproach * ray.direction;
+		glm::vec3 toCenter = center - nearest;
+		float b = glm::length(toCenter);
+
+		// Too close: the light falls into the hole
+		float shadowRadius = 2.6f * schwarzschildRadius;
+		if (b < shadowRadius)
+		{
+			color = glm::vec3(0.0f);
+			return true;
+		}
+
+		float fade = 1.0f - (b * b) / (influenceRadius * influenceRadius);
+		float angle = 2.0f * schwarzschildRadius / b * fade * fade;
+		glm::vec3 direction = glm::normalize(cos(angle) * ray.direction + sin(angle) * toCenter / b);
+
+		Ray bent(nearest, direction, ray.recursionDepth);
+		bent.comingFromMaterial = ray.comingFromMaterial;
+		bent.ignoredObject = this;
+
+		float ring = (b - shadowRadius) / (0.05f * shadowRadius);
+		color = trace_ray(bent) + photonRingColor * exp(-ring * ring);
+		return true;
+	}
+};
+
 /**
  * Functions that computes if a ray intersects with an object that isnt light source return true, else false
  * @param ray Ray that is checked if blocked by an object
@@ -1297,10 +1810,13 @@ glm::vec3 getShadow(Ray ray, float distance)
 	glm::vec3 coeff(1.0f);
 	for (size_t i = 0; i < objects.size(); i++)
 	{
+		if (!objects[i]->material.castsShadow)
+			continue;
+
 		Hit hit = objects[i]->intersect(ray);
 		if (hit.hit == true && hit.distance > 0.0001f && hit.distance < distance) // avoid same object intersection
 		{
-			if (!hit.object->getMaterial().refracts)
+			if (!hit.object->material.refracts)
 			{
 				return glm::vec3(0.0f);
 			}
@@ -1313,7 +1829,11 @@ glm::vec3 getShadow(Ray ray, float distance)
 				continue;
 			}
 			float insideDistance = glm::distance(hit.intersection, otherHit.intersection);
-			coeff *= glm::exp(-hit.object->getMaterial().absorption * insideDistance);
+			// A light inside the object: the ray coming back from it meets the surface from within,
+			// and the path through the object is the part from that surface to the light
+			if (glm::dot(reverseRay.direction, otherHit.normal) > 0.0f)
+				insideDistance = otherHit.distance;
+			coeff *= glm::exp(-hit.object->material.absorption * insideDistance);
 		}
 	}
 	return coeff;
@@ -1345,7 +1865,8 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 	if (material.texture != nullptr ||
 		material.normalMap != nullptr ||
 		material.ambientOcclusionMap != nullptr ||
-		material.roughnessMap != nullptr)
+		material.roughnessMap != nullptr ||
+		material.noiseDisc)
 	{
 		uv = hit.object->getUVCoordinates(hit);
 
@@ -1359,6 +1880,8 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 		// Gamma decoding
 		if (!material.texture->isHDR())
 			diffuseColor = glm::pow(diffuseColor, glm::vec3(2.2f));
+		// The diffuse colour of the material tints the texture (white, the default, leaves it unchanged)
+		diffuseColor *= material.diffuse;
 		ambientColor = diffuseColor;
 	}
 
@@ -1397,11 +1920,32 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 		shininess = 0.5f / pow(r, 4.0f) - 0.5f;
 	}
 
+	// Surfaces that only give off light (no diffuse and no specular part) do not need the lights at all
+	bool usesLights = glm::dot(diffuseColor + material.specular, glm::vec3(1.0f)) > 0.0f;
+
 	for (Light *light : lights)
 	{
+		if (!usesLights)
+			break;
 
 		glm::vec3 lightPointVector = light->position - point;
 		glm::vec3 normalLight = glm::normalize(lightPointVector);
+
+		float distance = glm::distance(light->position, point) * light->falloff;
+
+		float a1 = 1.0f;
+		float a2 = 0.08f;
+		float a3 = 0.03f;
+
+		float attenuation = 1.0f / (a1 + a2 * distance + a3 * (distance * distance));
+
+		float cosTheta = glm::dot(shadingNormal, normalLight);
+		// The light is behind the surface: it adds nothing, so no shadow ray is needed
+		if (cosTheta <= 0)
+		{
+			continue;
+		}
+
 		// Shadow calculation: the shadow ray goes to a random point of the light (soft shadows),
 		// while the shading itself keeps using the centre of the light
 		glm::vec3 shadowOrigin = point + geometricNormal * SECONDARY_RAY_COEFF;
@@ -1411,12 +1955,6 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 		if (max(shadowCoeff.r, max(shadowCoeff.g, shadowCoeff.b)) <= 0.001f)
 		{
 			continue;
-		}
-
-		float cosTheta = glm::dot(shadingNormal, normalLight);
-		if (cosTheta < 0)
-		{
-			cosTheta = 0;
 		}
 
 		glm::vec3 reflection = glm::reflect(normalLight, shadingNormal);
@@ -1439,18 +1977,43 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
 				material.specular * pow(cosAlpha, shininess);
 		}
 
-		float distance = glm::distance(light->position, point);
-
-		float a1 = 1.0f;
-		float a2 = 0.08f;
-		float a3 = 0.03f;
-
-		float attenuation = 1.0f / (a1 + a2 * distance + a3 * (distance * distance));
-
 		color += (diffuseFromLight + specularColor) * light->color * attenuation * shadowCoeff;
 	}
 
+	// Light given off by the surface itself
+	if (material.noiseDisc)
+	{
+		color += material.emission * discEmission(uv.x, uv.y * (float)M_TWO_PI);
+	}
+	else
+	{
+		color += material.emission;
+	}
+
 	return color;
+}
+
+/**
+ Finds the first object that a ray meets
+ @return The closest hit, with hit = false if the ray leaves the scene
+ */
+Hit findClosestHit(const Ray &ray)
+{
+	Hit closest_hit;
+
+	closest_hit.hit = false;
+	closest_hit.distance = INFINITY;
+
+	for (size_t k = 0; k < objects.size(); k++)
+	{
+		if (objects[k] == ray.ignoredObject)
+			continue;
+
+		Hit hit = objects[k]->intersect(ray);
+		if (hit.hit == true && hit.distance < closest_hit.distance && hit.distance > 0.0001f)
+			closest_hit = hit;
+	}
+	return closest_hit;
 }
 
 /**
@@ -1460,23 +2023,25 @@ glm::vec3 PhongModel(glm::vec3 point, glm::vec3 normal, glm::vec3 view_direction
  */
 glm::vec3 trace_ray(Ray ray)
 {
+	return shade(ray, findClosestHit(ray));
+}
 
-	Hit closest_hit;
-
-	closest_hit.hit = false;
-	closest_hit.distance = INFINITY;
-
-	for (int k = 0; k < objects.size(); k++)
-	{
-		Hit hit = objects[k]->intersect(ray);
-		if (hit.hit == true && hit.distance < closest_hit.distance && hit.distance > 0.0001f)
-			closest_hit = hit;
-	}
-
+/**
+ Computes the colour seen along a ray whose closest hit is already known
+ @param ray Ray that was traced through the scene
+ @param closest_hit First object that the ray meets
+ @return Color at the intersection point
+ */
+glm::vec3 shade(Ray ray, Hit closest_hit)
+{
 	glm::vec3 color(0.0);
 
 	if (closest_hit.hit)
 	{
+		// Objects that bend light (the black hole) have no surface to shade
+		if (closest_hit.object->bendRay(ray, color))
+			return color;
+
 		Material *objMaterial = &closest_hit.object->material;
 
 		// If fully reflective no reason to calculate color normally
@@ -1504,7 +2069,7 @@ glm::vec3 trace_ray(Ray ray)
 
 			Ray reflectedRay = Ray(closest_hit.intersection + n * SECONDARY_RAY_COEFF * 10.0f, reflectedRayDirection, ray.recursionDepth - 1);
 			reflectedRay.comingFromMaterial = ray.comingFromMaterial;
-			color += trace_ray(reflectedRay) * objMaterial->reflection;
+			color += trace_ray(reflectedRay) * objMaterial->reflection * objMaterial->reflectionTint;
 		}
 
 		// If refracts
@@ -1567,199 +2132,507 @@ glm::vec3 trace_ray(Ray ray)
 	}
 	return color;
 }
+/// Camera: where it is, the point it looks at, which way is up for it, and its horizontal field of view in degrees
+glm::vec3 cameraPosition(0.0f, 0.0f, 0.0f);
+glm::vec3 cameraTarget(0.0f, 0.0f, 1.0f);
+glm::vec3 cameraUp(0.0f, 1.0f, 0.0f);
+float cameraFov = 90.0f;
+
 /**
- Function defining the scene
+ Function defining the scene: the last position of a famous chess game (the "Immortal Game", 1851),
+ played with gold against glass on a marble board that floats in space next to a black hole.
+ Gold gave away its queen, both rooks and a bishop to win; those pieces drift towards the hole.
  */
-void sceneDefinition(glm::vec3 camera_origin)
+void sceneDefinition()
 {
-	const float floorY = -3.0f;
+	// ---------- Camera ----------
+
+	cameraPosition = glm::vec3(-4.7f, 1.65f, 7.3f);
+	cameraTarget = glm::vec3(0.0f, 0.9f, 1.4f);
+	cameraFov = 58.0f;
+
+	// Axes of the camera. The things in the sky are placed by where they should appear in the picture
+	glm::vec3 forward = glm::normalize(cameraTarget - cameraPosition);
+	glm::vec3 right = glm::normalize(glm::cross(cameraUp, forward));
+	glm::vec3 up = glm::cross(forward, right);
+
+	// Direction that appears `degreesRight` and `degreesUp` away from the centre of the picture
+	auto skyDirection = [&](float degreesRight, float degreesUp)
+	{
+		float a = glm::radians(degreesRight), e = glm::radians(degreesUp);
+		return cos(e) * (cos(a) * forward + sin(a) * right) + sin(e) * up;
+	};
+	// Point at a given distance from the camera in that direction
+	auto sky = [&](float degreesRight, float degreesUp, float distance)
+	{
+		return cameraPosition + distance * skyDirection(degreesRight, degreesUp);
+	};
+
+	// ---------- Helpers ----------
+
+	auto turn = [](float degrees, glm::vec3 axis)
+	{
+		return glm::rotate(glm::mat4(1.0f), glm::radians(degrees), axis);
+	};
+	// Matrix that puts an object of size 1 at `position`, with the given size and rotation
+	auto placed = [](glm::vec3 position, float size, glm::mat4 rotation)
+	{
+		return glm::translate(glm::mat4(1.0f), position) * rotation * glm::scale(glm::mat4(1.0f), glm::vec3(size));
+	};
+
+	// Loads a mesh that will be placed in the scene with MeshInstance, any number of times
+	auto loadMesh = [](const std::string &path)
+	{
+		Mesh *mesh = new Mesh(path.c_str(), Material());
+		mesh->transform(glm::mat4(1.0f)); // keeps the mesh as it is in the file; computes missing normals and builds its tree
+		return mesh;
+	};
+
+	// Textured sphere; `rotation` turns the texture on it
+	auto addPlanet = [&](glm::vec3 center, float radius, Material material, glm::mat4 rotation)
+	{
+		Sphere *planet = new Sphere(radius, center, material);
+		planet->setTransformation(rotation);
+		objects.push_back(planet);
+	};
 
 	// ---------- Materials ----------
 
-	// Oak floor: textured, normal-mapped and slightly reflective
-	Material oakFloor;
-	oakFloor.texture = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_diff_2k.jpg");
-	oakFloor.normalMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_nor_gl_2k.jpg");
-	oakFloor.roughnessMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_rough_2k.jpg");
-	oakFloor.ambientOcclusionMap = new ImageReader("./textures/oak_wood/textures/oak_wood_planks_ao_2k.jpg");
-	oakFloor.ambient = vec3(0.05f);
-	oakFloor.specular = vec3(0.2f);
-	oakFloor.shininess = 40.0f;
-	oakFloor.reflection = 0.12f;
-	oakFloor.textureScaling = glm::vec2(0.2f);
-
-	Material marble;
-	marble.texture = new ImageReader("./textures/marble/textures/marble_tiles_diff_2k.jpg");
-	marble.normalMap = new ImageReader("./textures/marble/textures/marble_tiles_nor_gl_2k.jpg");
-	marble.roughnessMap = new ImageReader("./textures/marble/textures/marble_tiles_rough_2k.jpg");
-	marble.ambient = vec3(0.05f);
-	marble.specular = vec3(0.4f);
-	marble.shininess = 60.0f;
-	marble.textureScaling = glm::vec2(3.0f, 2.0f);
-
-	Material earthTexture;
-	earthTexture.texture = new ImageReader("./textures/other/earth.jpg");
-	earthTexture.ambient = vec3(0.05f);
-	earthTexture.specular = vec3(0.3f);
-	earthTexture.shininess = 30.0f;
-
-	Material pebbles;
-	pebbles.texture = new ImageReader("./textures/other/pebbelsDiffuse.jpg");
-	pebbles.normalMap = new ImageReader("./textures/other/pebbelsNormals.jpg");
-	pebbles.ambient = vec3(0.05f);
-	pebbles.specular = vec3(0.2f);
-	pebbles.shininess = 20.0f;
-	pebbles.textureScaling = glm::vec2(2.0f);
-
-	Material spotTexture;
-	spotTexture.texture = new ImageReader("./textures/other/spot_texture.png");
-	spotTexture.ambient = vec3(0.05f);
-	spotTexture.specular = vec3(0.15f);
-	spotTexture.shininess = 20.0f;
-
-	Material mirror;
-	mirror.diffuse = glm::vec3(0.0f);
-	mirror.specular = glm::vec3(1.0f);
-	mirror.shininess = 100.0f;
-	mirror.reflection = 1.0f;
-
-	// Polished metal for the dragon: mostly reflection, with a warm tint from the diffuse part
-	Material bronze;
-	bronze.diffuse = glm::vec3(0.75f, 0.45f, 0.15f);
-	bronze.ambient = glm::vec3(0.08f, 0.05f, 0.02f);
-	bronze.specular = glm::vec3(1.0f, 0.8f, 0.5f);
-	bronze.shininess = 80.0f;
-	bronze.reflection = 0.55f;
-
-	// Glazed ceramic for the teapot
-	Material ceramic;
-	ceramic.diffuse = glm::vec3(0.7f, 0.08f, 0.08f);
-	ceramic.ambient = glm::vec3(0.07f, 0.01f, 0.01f);
-	ceramic.specular = glm::vec3(0.9f);
-	ceramic.shininess = 120.0f;
-	ceramic.reflection = 0.15f;
-	// Perlin noise bumps: an uneven, hand-made glaze
-	ceramic.noiseBump = 0.25f;
-	ceramic.noiseScale = 7.0f;
-
-	// Perlin noise marble for the statue: white stone with dark veins
-	Material veinedMarble;
-	veinedMarble.diffuse = glm::vec3(0.9f, 0.88f, 0.84f);
-	veinedMarble.specular = glm::vec3(0.4f);
-	veinedMarble.shininess = 60.0f;
-	veinedMarble.noiseMarble = true;
-	veinedMarble.noiseColor = glm::vec3(0.12f, 0.16f, 0.22f);
-	veinedMarble.noiseScale = 0.9f;
-
-	// Helper for coloured glass: absorption is what the glass removes per unit distance
+	// Coloured glass: absorption is what the glass removes per unit distance (Beer-Lambert),
+	// so thin parts stay pale and thick parts get dark and saturated
 	auto makeGlass = [](glm::vec3 absorption, float refractiveIndex)
 	{
 		Material m;
 		m.diffuse = glm::vec3(0.0f);
-		m.specular = glm::vec3(0.6f);
-		m.shininess = 120.0f;
+		m.specular = glm::vec3(0.8f);
+		m.shininess = 150.0f;
 		m.refracts = true;
 		m.refractiveIndex = refractiveIndex;
 		m.absorption = absorption;
 		return m;
 	};
-	Material greenGlass = makeGlass(glm::vec3(0.5f, 0.08f, 0.4f), 1.5f);
-	Material blueGlass = makeGlass(glm::vec3(0.9f, 0.35f, 0.05f), 1.5f);
+	Material glass = makeGlass(glm::vec3(2.2f, 0.5f, 0.1f), 1.5f); // takes away red: blue-green
+	Material ruby = makeGlass(glm::vec3(0.12f, 2.4f, 1.9f), 1.5f); // takes away green and blue: red
 
-	// ---------- Helpers ----------
+	// Polished gold: it reflects a golden image of its surroundings
+	Material gold;
+	gold.diffuse = glm::vec3(1.0f, 0.7f, 0.22f);
+	gold.ambient = glm::vec3(0.5f, 0.33f, 0.1f);
+	gold.specular = glm::vec3(1.0f, 0.85f, 0.5f);
+	gold.shininess = 90.0f;
+	gold.reflection = 0.5f;
+	gold.reflectionTint = glm::vec3(1.0f, 0.8f, 0.42f);
 
-	// Upright cone with its apex at `apex` and its base on the floor
-	auto addCone = [&](glm::vec3 apex, float baseRadius, Material material)
+	// Board. The light squares and the rim are marble made with Perlin noise: white stone with wide dark
+	// veins and nearly black stone with thin pale veins. The noise is a function of the position in space,
+	// so the veins of the rim run on around its edges, as in a block cut out of real stone.
+	// The dark squares are photographed marble (ambientcg.com, CC0) with normal and roughness maps.
+	Material lightSquares;
+	lightSquares.diffuse = glm::vec3(0.8f, 0.78f, 0.74f);
+	lightSquares.noiseMarble = true;
+	lightSquares.noiseColor = glm::vec3(0.03f, 0.05f, 0.1f);
+	lightSquares.noiseScale = 0.55f;
+	lightSquares.noiseVeins = 0.45f;
+	lightSquares.specular = glm::vec3(0.35f);
+	lightSquares.shininess = 80.0f;
+	lightSquares.reflection = 0.1f;
+
+	Material darkSquares;
+	darkSquares.texture = new ImageReader("./textures/space/marble009_color_2k.jpg");
+	darkSquares.normalMap = new ImageReader("./textures/space/marble009_normalgl_2k.jpg");
+	darkSquares.roughnessMap = new ImageReader("./textures/space/marble009_roughness_2k.jpg");
+	darkSquares.diffuse = glm::vec3(2.0f); // brightens the very dark photograph, so that shadows show on it
+	darkSquares.specular = glm::vec3(0.5f);
+	darkSquares.reflection = 0.35f;
+	darkSquares.textureScaling = glm::vec2(2.0f);
+
+	Material boardRim;
+	boardRim.diffuse = glm::vec3(0.015f, 0.03f, 0.027f);
+	boardRim.noiseMarble = true;
+	boardRim.noiseColor = glm::vec3(0.85f, 0.9f, 0.8f);
+	boardRim.noiseScale = 0.9f;
+	boardRim.noiseVeins = 0.15f;
+	boardRim.specular = glm::vec3(0.3f);
+	boardRim.shininess = 80.0f;
+	boardRim.reflection = 0.12f;
+
+	// Base of the board: stone tiles whose relief comes from a normal map (3dtextures.me, CC0)
+	Material boardBase;
+	boardBase.texture = new ImageReader("./textures/tile072/Tiles_072_basecolor.png");
+	boardBase.normalMap = new ImageReader("./textures/tile072/Tiles_072_normal.png");
+	boardBase.roughnessMap = new ImageReader("./textures/tile072/Tiles_072_roughness.png");
+	boardBase.ambientOcclusionMap = new ImageReader("./textures/tile072/Tiles_072_ambientOcclusion.png");
+	boardBase.specular = glm::vec3(0.35f);
+	boardBase.textureScaling = glm::vec2(0.8f);
+
+	// ---------- Environment ----------
+
+	// Rays that leave the scene see the Milky Way (solarsystemscope.com, CC BY 4.0)
+	environmentMap = new ImageReader("./textures/environment/8k_stars_milky_way.jpg");
+	environmentIntensity = 22.0f;
+	// The map has the band of the Milky Way along its equator and the bright centre of the galaxy at +z.
+	// The rows of this matrix are the axes of the map in the scene: the centre of the galaxy is put
+	// in the upper part of the picture and the band is tilted.
 	{
-		Cone *cone = new Cone(material);
-		cone->setTransformation(
-			glm::translate(glm::mat4(1.0f), apex) *
-			glm::scale(glm::mat4(1.0f), glm::vec3(baseRadius, apex.y - floorY, baseRadius)) *
-			glm::rotate(glm::mat4(1.0f), (float)M_PI, glm::vec3(1, 0, 0)));
-		objects.push_back(cone);
+		glm::vec3 galaxyCenter = skyDirection(-6.0f, 13.0f);
+		glm::vec3 galaxyPole = glm::vec3(turn(-32.0f, galaxyCenter) * glm::vec4(glm::normalize(up - glm::dot(up, galaxyCenter) * galaxyCenter), 0.0f));
+		environmentOrientation = glm::transpose(glm::mat3(glm::cross(galaxyPole, galaxyCenter), galaxyPole, galaxyCenter));
+	}
+	ambient_light = glm::vec3(0.03f);
+
+	// ---------- Board ----------
+
+	// One square is one unit; the top of the board is the plane y = 0 and its centre is the origin.
+	// Files a..h run along +x and ranks 1..8 along +z.
+	objects.push_back(new Box(boardRim, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.07f, 0.0f)) *
+											glm::scale(glm::mat4(1.0f), glm::vec3(4.5f, 0.06f, 4.5f))));
+	objects.push_back(new Box(boardBase, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.53f, 0.0f)) *
+											 glm::scale(glm::mat4(1.0f), glm::vec3(4.36f, 0.4f, 4.36f))));
+	objects.push_back(new CheckerSquares(0, darkSquares, glm::mat4(1.0f)));
+	objects.push_back(new CheckerSquares(1, lightSquares, glm::mat4(1.0f)));
+
+	// ---------- Chess pieces ----------
+
+	// Two downloaded chess sets are prepared by tools/prepare_space_assets.py:
+	// "chess_" is the classic one (rounded by subdivision), "chess2_" a more ornate one
+	const std::string chessSet = "./meshes/space/chess_";
+	Mesh *pawn = loadMesh(chessSet + "pawn.obj");
+	Mesh *rook = loadMesh(chessSet + "rook.obj");
+	Mesh *knight = loadMesh(chessSet + "knight.obj");
+	Mesh *bishop = loadMesh(chessSet + "bishop.obj");
+	Mesh *queen = loadMesh(chessSet + "queen.obj");
+	Mesh *king = loadMesh(chessSet + "king.obj");
+
+	// Puts a piece on a square given by its chess name (file 'a'..'h', rank 1..8), turned around its axis.
+	// The pieces stand a hair above the board, so that a ray leaving a glass piece through its base
+	// still has the board in front of it.
+	auto addPiece = [&](Mesh *mesh, const Material &material, char file, int rank, float degrees)
+	{
+		glm::vec3 position(file - 'a' - 3.5f, 0.004f, rank - 4.5f);
+		objects.push_back(new MeshInstance(mesh, material, placed(position, 1.0f, turn(degrees, glm::vec3(0, 1, 0)))));
 	};
 
-	// Loads a mesh, turns it with `orientation`, scales it to `height` and stands it on the floor at (x, z).
-	// The files come in arbitrary units and positions, so the bounding box is used to fit them.
-	auto addMesh = [&](const char *path, Material material, float height, float x, float z, glm::mat4 orientation)
+	// Gold (White): king e2, knights d5 and g7, bishop e7, pawns a2 c2 d3 e5 g4 h5
+	addPiece(king, gold, 'e', 2, 0.0f);
+	addPiece(knight, gold, 'd', 5, 180.0f);
+	addPiece(knight, gold, 'g', 7, 180.0f);
+	addPiece(bishop, gold, 'e', 7, 0.0f);
+	addPiece(pawn, gold, 'a', 2, 0.0f);
+	addPiece(pawn, gold, 'c', 2, 0.0f);
+	addPiece(pawn, gold, 'd', 3, 0.0f);
+	addPiece(pawn, gold, 'e', 5, 0.0f);
+	addPiece(pawn, gold, 'g', 4, 0.0f);
+	addPiece(pawn, gold, 'h', 5, 0.0f);
+
+	// Glass (Black), checkmated: king d8, queen a1, rooks a8 h8, bishops c8 g1, knights a6 f6, pawns a7 b5 d7 f7 h7.
+	// The king and the queen are of red glass, the rest of the army of blue-green glass.
+	addPiece(king, ruby, 'd', 8, 0.0f);
+	addPiece(queen, ruby, 'a', 1, 0.0f);
+	addPiece(rook, glass, 'a', 8, 0.0f);
+	addPiece(rook, glass, 'h', 8, 0.0f);
+	addPiece(bishop, glass, 'c', 8, 0.0f);
+	addPiece(bishop, glass, 'g', 1, 0.0f);
+	addPiece(knight, glass, 'a', 6, 0.0f);
+	addPiece(knight, glass, 'f', 6, 0.0f);
+	addPiece(pawn, glass, 'a', 7, 0.0f);
+	addPiece(pawn, glass, 'b', 5, 0.0f);
+	addPiece(pawn, glass, 'd', 7, 0.0f);
+	addPiece(pawn, glass, 'f', 7, 0.0f);
+	addPiece(pawn, glass, 'h', 7, 0.0f);
+
+	// ---------- Black hole ----------
+
+	glm::vec3 holeCenter = sky(4.0f, 9.5f, 160.0f);
+	float discRadius = 36.0f;		 // outer edge of the gas disc
+	const float discInner = 0.3f;	 // its inner edge, as a fraction of the outer one
+	float schwarzschildRadius = discRadius * discInner / 3.0f; // the gas starts at 3 Schwarzschild radii
+
+	// Rotation for a disc, a ring or a planet at `position`: it turns the y axis into the axis of the
+	// object. Seen from the camera, the axis leans `tilt` degrees towards the viewer (0 would show a
+	// disc exactly edge-on, 90 face-on) and `roll` degrees sideways.
+	auto tiltedFrame = [&](glm::vec3 position, float tilt, float roll)
 	{
-		Mesh *mesh = new Mesh(path, material);
-		glm::vec3 box_min, box_max;
-		mesh->getBounds(orientation, box_min, box_max);
-		float scale = height / (box_max.y - box_min.y);
-		glm::vec3 center = 0.5f * (box_min + box_max);
-		mesh->transform(
-			glm::translate(glm::mat4(1.0f), glm::vec3(x, floorY, z)) *
-			glm::scale(glm::mat4(1.0f), glm::vec3(scale)) *
-			glm::translate(glm::mat4(1.0f), glm::vec3(-center.x, -box_min.y, -center.z)) *
-			orientation);
-		objects.push_back(mesh);
+		glm::vec3 view = glm::normalize(position - cameraPosition);
+		glm::vec3 side = glm::normalize(glm::cross(up, view));
+		glm::vec3 above = glm::cross(view, side);
+		glm::vec3 axis = glm::vec3(turn(roll, view) * glm::vec4(cos(glm::radians(tilt)) * above - sin(glm::radians(tilt)) * view, 0.0f));
+		glm::vec3 x = glm::normalize(glm::cross(axis, view));
+		glm::vec3 z = glm::cross(x, axis);
+		return glm::mat4(glm::vec4(x, 0.0f), glm::vec4(axis, 0.0f), glm::vec4(z, 0.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
 	};
-	auto turnY = [](float degrees)
+
+	// Glowing gas: its look comes from Perlin noise (discOpacity and discEmission)
+	Material gas;
+	gas.diffuse = glm::vec3(0.0f);
+	gas.noiseDisc = true;
+	gas.emission = glm::vec3(2.6f);
+	gas.castsShadow = false;
+	objects.push_back(new Ring(discInner, gas, placed(holeCenter, discRadius, tiltedFrame(holeCenter, 8.0f, -14.0f))));
+	objects.push_back(new GravityLens(holeCenter, schwarzschildRadius, 1.7f * discRadius));
+
+	// ---------- Planets ----------
+
+	Material earthSurface;
+	earthSurface.texture = new ImageReader("./textures/space/earth_clouds.jpg");
+	earthSurface.diffuse = glm::vec3(0.75f);
+	earthSurface.castsShadow = false; // the light that the Earth sends to the scene starts at its centre (see Lights)
+	glm::vec3 earthCenter = sky(21.5f, -4.0f, 120.0f);
+	addPlanet(earthCenter, 25.0f, earthSurface, tiltedFrame(earthCenter, 20.0f, 23.0f) * turn(200.0f, glm::vec3(0, 1, 0)));
+
+	Material moonSurface;
+	moonSurface.texture = new ImageReader("./textures/other/2k_moon.jpg");
+	addPlanet(sky(13.0f, 17.5f, 180.0f), 5.5f, moonSurface, turn(60.0f, glm::vec3(0, 1, 0)));
+
+	// Saturn; the rings are partly transparent (stochastic transparency from their opacity map)
+	glm::vec3 saturnCenter = sky(-20.0f, 12.0f, 230.0f);
+	float saturnRadius = 15.0f;
+	glm::mat4 saturnFrame = tiltedFrame(saturnCenter, 20.0f, 24.0f);
+	Material saturnSurface;
+	saturnSurface.texture = new ImageReader("./textures/other/2k_saturn.jpg");
+	addPlanet(saturnCenter, saturnRadius, saturnSurface, saturnFrame);
+
+	Material saturnRings;
+	saturnRings.texture = new ImageReader("./textures/space/saturn_ring_color.png");
+	saturnRings.opacityMap = new ImageReader("./textures/space/saturn_ring_alpha.png");
+	objects.push_back(new Ring(1.24f / 2.27f, saturnRings, placed(saturnCenter, 2.27f * saturnRadius, saturnFrame)));
+
+	// Jupiter is behind the camera: it is only seen as a reflection, in the gold and in the visor of the astronaut
+	Material jupiterSurface;
+	jupiterSurface.texture = new ImageReader("./textures/other/2k_jupiter.jpg");
+	glm::vec3 jupiterCenter = cameraPosition - 230.0f * glm::normalize(forward + 0.25f * up - 0.15f * right);
+	addPlanet(jupiterCenter, 85.0f, jupiterSurface, turn(15.0f, forward));
+
+	// ---------- Asteroids ----------
+
+	// One rock mesh (polyhaven.com, CC0), placed many times with different sizes and rotations.
+	// Its surface detail comes from a normal map.
+	Mesh *rock = loadMesh("./meshes/space/moon_rock_01.obj");
+	Material rockSurface;
+	rockSurface.texture = new ImageReader("./textures/space/moon_rock_01_diff_2k.jpg");
+	rockSurface.normalMap = new ImageReader("./textures/space/moon_rock_01_nor_gl_2k.jpg");
+	rockSurface.roughnessMap = new ImageReader("./textures/space/moon_rock_01_rough_2k.jpg");
+	rockSurface.ambientOcclusionMap = new ImageReader("./textures/space/moon_rock_01_ao_2k.jpg");
+	rockSurface.specular = glm::vec3(0.15f);
+
+	std::mt19937 scatter(11);
+	auto randomBetween = [&](float low, float high)
 	{
-		return glm::rotate(glm::mat4(1.0f), glm::radians(degrees), glm::vec3(0, 1, 0));
+		return low + (high - low) * (scatter() >> 8) * (1.0f / 16777216.0f);
+	};
+	auto randomRotation = [&]()
+	{
+		return turn(randomBetween(0.0f, 360.0f), glm::vec3(0, 1, 0)) *
+			   turn(randomBetween(0.0f, 360.0f), glm::vec3(1, 0, 0)) *
+			   turn(randomBetween(0.0f, 360.0f), glm::vec3(0, 0, 1));
 	};
 
-	// ---------- Environment and floor ----------
-
-	// Rays that leave the scene see this image (CC0, polyhaven.com)
-	environmentMap = new ImageReader("./textures/environment/cowboy_town_saloon_2k.hdr");
-
-	objects.push_back(new Plane(glm::vec3(0, 1, 0), glm::vec3(0, floorY, 0), oakFloor));
-
-	// ---------- Objects ----------
-
-	// Centrepiece: polished bronze dragon, shows the environment in its reflections
-	addMesh("./meshes/xyzrgb_dragon.obj", bronze, 6.5f, 0.5f, 15.0f, turnY(0.0f));
-
-	// Coloured glass with varying thickness: thin ears are pale, the body is dark
-	addMesh("./meshes/stanford-bunny.obj", greenGlass, 3.6f, -5.0f, 8.5f, turnY(180.0f));
-
-	// Glazed teapot
-	addMesh("./meshes/teapot.obj", ceramic, 2.4f, 5.0f, 8.5f, turnY(0.0f));
-
-	// Textured mesh: the cow uses the texture coordinates stored in its file
-	addMesh("./meshes/spot.obj", spotTexture, 2.2f, -2.8f, 10.5f, turnY(120.0f));
-
-	// Marble statue at the back (Perlin noise)
-	// (the file has z as its up axis, so it is first turned upright)
-	addMesh("./meshes/lucy.obj", veinedMarble, 10.0f, -9.5f, 22.0f,
-			turnY(0.0f) * glm::rotate(glm::mat4(1.0f), glm::radians(-90.0f), glm::vec3(1, 0, 0)));
-
-	// Absorbing medium: four spheres of exactly the same blue glass, only the size changes.
-	// The longer the path through the glass, the more light is absorbed (Beer-Lambert),
-	// so the spheres and their shadows get darker and more saturated from left to right.
-	float rowRadii[] = {0.35f, 0.6f, 0.85f, 1.1f};
-	float rowX[] = {-2.7f, -1.6f, -0.1f, 1.9f};
-	for (int k = 0; k < 4; k++)
+	// {degrees right, degrees up, distance, size}
+	const float rocks[][4] = {
+		{-12.5f, 18.0f, 60.0f, 3.6f},
+		{7.5f, 19.0f, 75.0f, 3.2f},
+		{-1.5f, 5.5f, 85.0f, 2.6f},
+		{-25.0f, 19.5f, 24.0f, 1.5f},
+		{9.0f, 13.0f, 26.0f, 0.8f},
+	};
+	for (const float *r : rocks)
 	{
-		objects.push_back(new Sphere(rowRadii[k], glm::vec3(rowX[k], floorY + rowRadii[k], 6.5f), blueGlass));
+		objects.push_back(new MeshInstance(rock, rockSurface, placed(sky(r[0], r[1], r[2]), r[3], randomRotation())));
 	}
 
-	// Mirror sphere
-	objects.push_back(new Sphere(2.2f, glm::vec3(8.5f, floorY + 2.2f, 15.0f), mirror));
+	// ---------- The pieces that Gold gave away, and the three pawns it took ----------
 
-	// Normal-mapped pebble sphere on a marble pedestal
-	addCone(glm::vec3(-13.0f, 1.0f, 18.0f), 1.5f, marble);
-	objects.push_back(new Sphere(1.1f, glm::vec3(-13.0f, 2.1f, 18.0f), pebbles));
+	// They drift away from the board along a curve that ends in the black hole, tumbling as they go.
+	// {mesh, gold or glass, degrees right and up in the picture, distance from the camera,
+	//  degrees it has turned over sideways, degrees it leans towards the camera}
+	struct Drifting
+	{
+		Mesh *mesh;
+		bool isGold;
+		float degreesRight, degreesUp, distance, roll, lean;
+	};
+	const Drifting drifting[] = {
+		{queen, true, -16.0f, 6.5f, 9.0f, 110.0f, 20.0f},
+		{pawn, false, -12.5f, 10.5f, 12.0f, -60.0f, -25.0f},
+		{rook, true, -9.0f, 12.8f, 16.0f, 140.0f, 30.0f},
+		{pawn, true, -6.0f, 14.2f, 21.0f, 40.0f, -30.0f},
+		{bishop, true, -3.2f, 14.6f, 28.0f, -110.0f, 15.0f},
+		{pawn, false, -0.8f, 14.4f, 38.0f, 75.0f, 40.0f},
+		{rook, true, 1.2f, 13.4f, 52.0f, -35.0f, -20.0f},
+		{pawn, false, 2.9f, 11.9f, 80.0f, -80.0f, -35.0f},
+	};
+	for (const Drifting &d : drifting)
+	{
+		objects.push_back(new MeshInstance(d.mesh, d.isGold ? gold : glass,
+										   placed(sky(d.degreesRight, d.degreesUp, d.distance), 1.0f,
+												  turn(d.roll, forward) * turn(d.lean, right))));
+	}
 
-	// Earth balanced on a normal-mapped marble cone
-	addCone(glm::vec3(11.5f, 3.0f, 24.0f), 2.2f, marble);
-	Sphere *earth = new Sphere(2.25f, glm::vec3(11.5f, 5.25f, 24.0f), earthTexture);
-	earth->setTransformation(
-		glm::rotate(
-			glm::mat4(1.0f),
-			glm::radians(260.0f),
-			glm::vec3(0.2, 0.8, 0)));
-	objects.push_back(earth);
+	// The second pawn that Gold lost has only just left the board: it floats past its near edge,
+	// turning around its middle
+	objects.push_back(new MeshInstance(pawn, gold, placed(sky(-23.0f, -17.5f, 4.8f), 1.0f, turn(75.0f, forward) * turn(15.0f, right)) *
+													   glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.45f, 0.0f))));
+
+	// ---------- Astronaut ----------
+
+	// The model stands on y = 0, is one unit tall and faces +z. It is first moved down by half a unit,
+	// so that it turns around its middle. The camera of this renderer shows the scene mirrored
+	// (its "right" is cross(up, forward)), so the model is mirrored as well: that way the flag and the
+	// letters on the suit read the right way round in the picture.
+	Material suit;
+	suit.texture = new ImageReader("./textures/space/astronaut_basecolor_2k.jpg");
+	suit.diffuse = glm::vec3(0.9f);
+	suit.specular = glm::vec3(0.1f);
+	suit.shininess = 20.0f;
+	Mesh *astronaut = loadMesh("./meshes/astronaut2/astronaut_3d_model.obj");
+	glm::mat4 astronautModel = glm::scale(glm::mat4(1.0f), glm::vec3(-1.0f, 1.0f, 1.0f)) * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.5f, 0.0f));
+	// Turned towards the camera and the board, leaning forward and tipped to one side, as if drifting
+	glm::mat4 astronautPose = turn(5.0f, glm::vec3(0, 1, 0)) * turn(-20.0f, glm::vec3(0, 0, 1)) * turn(15.0f, glm::vec3(1, 0, 0));
+	glm::mat4 astronautMatrix = placed(sky(16.0f, 6.0f, 7.0f), 1.5f, astronautPose) * astronautModel;
+	objects.push_back(new MeshInstance(astronaut, suit, astronautMatrix));
+
+	// The visor of the helmet is only painted on the model. Its triangles were copied into a mesh of
+	// their own (tools/prepare_space_assets.py), which lies just in front of the painted one and is a
+	// gold-coated mirror: it shows the board and what is behind the camera.
+	Material visor;
+	visor.diffuse = glm::vec3(0.3f, 0.2f, 0.05f);
+	visor.specular = glm::vec3(1.0f, 0.85f, 0.5f);
+	visor.shininess = 300.0f;
+	visor.reflection = 0.9f;
+	visor.reflectionTint = glm::vec3(1.0f, 0.8f, 0.42f);
+	objects.push_back(new MeshInstance(loadMesh("./meshes/space/astronaut_visor.obj"), visor, astronautMatrix));
+
+	// ---------- Space telescope (NASA 3D Resources) ----------
+
+	// The model was split into one mesh per texture; the parts share one transformation
+	glm::mat4 hubbleMatrix = placed(sky(22.5f, 15.5f, 30.0f), 4.0f, turn(40.0f, glm::vec3(0, 1, 0)) * turn(35.0f, glm::vec3(1, 0, 0)));
+	for (int part = 1; part <= 5; part++)
+	{
+		std::string name = "hubble_" + std::to_string(part);
+		Material material;
+		material.texture = new ImageReader(("./textures/space/" + name + ".png").c_str());
+		material.diffuse = glm::vec3(0.9f);
+		material.specular = glm::vec3(0.5f);
+		material.shininess = 40.0f;
+		material.reflection = 0.15f;
+		objects.push_back(new MeshInstance(loadMesh("./meshes/space/" + name + ".obj"), material, hubbleMatrix));
+	}
 
 	// ---------- Lights ----------
-	// The last parameter is the size of the light: bigger lights give softer shadows
-	lights.push_back(new Light(glm::vec3(-6, 14, 2), glm::vec3(6.0f), 1.2f));
-	lights.push_back(new Light(glm::vec3(9, 8, 5), glm::vec3(3.0f), 0.8f));
-	lights.push_back(new Light(glm::vec3(0, 12, 26), glm::vec3(3.0f), 1.0f));
+
+	// Three lights from three sides, each with its own colour: the white Sun from the left, the orange
+	// gas of the black hole from behind the board and the blue Earth from the right. All are far away,
+	// so their light does not get weaker across the scene (falloff 0), and all are large, which gives
+	// their shadows soft edges.
+	// How dark a shadow looks depends on how much stronger the main light is than everything else that
+	// reaches the shadow. So the Sun is by far the strongest light, the other two and the ambient light
+	// are weak, and the Sun stands low, which makes the shadows long.
+
+	// The Sun
+	glm::vec3 toSun = glm::normalize(0.35f * forward - 0.85f * right + glm::vec3(0.0f, 0.42f, 0.0f));
+	Light *sun = new Light(cameraTarget + 600.0f * toSun, glm::vec3(2.0f, 1.94f, 1.8f), 12.0f);
+	sun->falloff = 0.0f;
+	lights.push_back(sun);
+
+	// The Sun itself: a glowing sphere around the light. It is outside the picture, so it only shows
+	// up in reflections. It must not block the light that comes from inside it.
+	Material sunSurface;
+	sunSurface.diffuse = glm::vec3(0.0f);
+	sunSurface.emission = glm::vec3(30.0f, 27.0f, 22.0f);
+	sunSurface.castsShadow = false;
+	objects.push_back(new Sphere(sun->radius, sun->position, sunSurface));
+
+	// The glowing gas around the black hole. It is low behind the board: it lights the edges of the
+	// pieces that face it and throws their long shadows towards the camera.
+	Light *gasLight = new Light(holeCenter, glm::vec3(1.4f, 0.7f, 0.26f), 0.6f * discRadius);
+	gasLight->falloff = 0.0f;
+	lights.push_back(gasLight);
+
+	// Sunlight that the Earth throws back: a blue light as large as the planet
+	Light *earthLight = new Light(earthCenter, glm::vec3(0.3f, 0.45f, 0.8f), 25.0f);
+	earthLight->falloff = 0.0f;
+	lights.push_back(earthLight);
 }
 
+/// The glow is made from light brighter than GLOW_THRESHOLD times white (more than a sunlit white surface
+/// gives: only light sources and their mirror images), and one sample adds at most GLOW_LIMIT to it
+const float GLOW_THRESHOLD = 2.0f;
+const float GLOW_LIMIT = 6.0f;
+
+/**
+ Glow around the very bright parts of the picture (glowing gas, the reflection of the Sun in gold or glass).
+ `glow` holds for every pixel the light that was too bright to be displayed. It is spread over the
+ neighbouring pixels with a narrow and a wide Gaussian blur and added to the picture.
+ */
+void addGlow(vector<glm::vec3> &picture, const vector<glm::vec3> &glow, int width, int height)
+{
+	// The blurred glow is smooth, so it is computed at a quarter of the resolution
+	const int factor = 4;
+	int w = (width + factor - 1) / factor;
+	int h = (height + factor - 1) / factor;
+
+	vector<glm::vec3> small(w * h, glm::vec3(0.0f));
+	for (int j = 0; j < height; j++)
+		for (int i = 0; i < width; i++)
+			small[(j / factor) * w + i / factor] += glow[j * width + i] / (float)(factor * factor);
+
+	// Gaussian blur done in two passes (along x, then along y), which gives the same result as the 2D filter
+	auto blur = [&](const vector<glm::vec3> &source, float sigma)
+	{
+		int radius = max(1, (int)ceil(3.0f * sigma));
+		vector<float> weights(2 * radius + 1);
+		float sum = 0.0f;
+		for (int k = -radius; k <= radius; k++)
+			sum += weights[k + radius] = exp(-0.5f * k * k / (sigma * sigma));
+		for (float &weight : weights)
+			weight /= sum;
+
+		vector<glm::vec3> pass(w * h), result(w * h);
+		for (int j = 0; j < h; j++)
+			for (int i = 0; i < w; i++)
+			{
+				glm::vec3 value(0.0f);
+				for (int k = max(-radius, -i); k <= min(radius, w - 1 - i); k++)
+					value += weights[k + radius] * source[j * w + i + k];
+				pass[j * w + i] = value;
+			}
+		for (int j = 0; j < h; j++)
+			for (int i = 0; i < w; i++)
+			{
+				glm::vec3 value(0.0f);
+				for (int k = max(-radius, -j); k <= min(radius, h - 1 - j); k++)
+					value += weights[k + radius] * pass[(j + k) * w + i];
+				result[j * w + i] = value;
+			}
+		return result;
+	};
+
+	// The sizes follow the width of the picture, so a small preview looks like the full render
+	vector<glm::vec3> narrow = blur(small, 0.0025f * width / factor);
+	vector<glm::vec3> wide = blur(small, 0.016f * width / factor);
+
+	// Back to full resolution with bilinear interpolation
+	for (int j = 0; j < height; j++)
+		for (int i = 0; i < width; i++)
+		{
+			float x = glm::clamp((i + 0.5f) / factor - 0.5f, 0.0f, w - 1.0f);
+			float y = glm::clamp((j + 0.5f) / factor - 0.5f, 0.0f, h - 1.0f);
+			int i0 = (int)x, j0 = (int)y;
+			int i1 = min(i0 + 1, w - 1), j1 = min(j0 + 1, h - 1);
+			float fx = x - i0, fy = y - j0;
+
+			auto at = [&](int a, int b)
+			{
+				return 0.55f * narrow[b * w + a] + 0.45f * wide[b * w + a];
+			};
+			picture[j * width + i] += glm::mix(glm::mix(at(i0, j0), at(i1, j0), fx), glm::mix(at(i0, j1), at(i1, j1), fx), fy);
+		}
+}
+
+/**
+ Usage: main [output file [width height [samples per axis]]]
+ Without arguments the full picture is written to ./result.ppm. A small size with 1 sample per axis
+ gives a preview in a few seconds, e.g.  main preview.ppm 771 540 1
+ */
 int main(int argc, const char *argv[])
 {
 
@@ -1767,21 +2640,34 @@ int main(int argc, const char *argv[])
 
 	int width = 3084;  // width of the image
 	int height = 2160; // height of the image
-	float fov = 90;	   // field of view
 
-	float distanceFromCamera = 1;
-	glm::vec3 camera_origin(0, 0, 0);
-	glm::vec3 viewport_center(camera_origin.x, camera_origin.y, camera_origin.z + distanceFromCamera);
+	if (argc >= 4)
+	{
+		width = max(1, atoi(argv[2]));
+		height = max(1, atoi(argv[3]));
+	}
+	if (argc >= 5)
+	{
+		SAMPLES_PER_AXIS = max(1, atoi(argv[4]));
+	}
 
-	sceneDefinition(camera_origin); // Let's define a scene
+	sceneDefinition(); // Let's define a scene
 
-	float halfWidthInCoor = tan(fov / 2 * M_PI / 180) / distanceFromCamera; // IN Coordinates
+	// Axes of the camera: it looks along `forward`, x of the picture goes along `right` and y along `up`
+	glm::vec3 forward = glm::normalize(cameraTarget - cameraPosition);
+	glm::vec3 right = glm::normalize(glm::cross(cameraUp, forward));
+	glm::vec3 up = glm::cross(forward, right);
+
+	// The picture plane is at distance 1 in front of the camera
+	float halfWidthInCoor = tan(cameraFov / 2 * M_PI / 180); // IN Coordinates
 	float pixel_width = halfWidthInCoor * 2 / width;
 
-	float leftEdge = viewport_center.x - pixel_width * width / 2;
-	float topEdge = viewport_center.y + pixel_width * height / 2;
+	float leftEdge = -pixel_width * width / 2;
+	float topEdge = pixel_width * height / 2;
 
-	Image image(width, height); // Create an image where we will store the result
+	// The picture before tone mapping, and the light of every pixel that is too bright to display
+	vector<glm::vec3> picture(width * height);
+	vector<glm::vec3> glow(width * height);
 
 	// Render on all CPU cores: every thread keeps taking the next column that is not rendered yet.
 	// Pixels are independent and the scene is only read, so no locking is needed.
@@ -1801,6 +2687,7 @@ int main(int argc, const char *argv[])
 					std::shuffle(lightCells.begin(), lightCells.end(), randomGenerator);
 
 				glm::vec3 color(0.0f);
+				glm::vec3 excess(0.0f);
 				for (int sample = 0; sample < sampleCount; sample++)
 				{
 					// Position of the sample inside the pixel, in [0, 1): a random point of its
@@ -1818,18 +2705,19 @@ int main(int argc, const char *argv[])
 					float pointX = leftEdge + (i + offsetX) * pixel_width;
 					float pointY = topEdge - (j + offsetY) * pixel_width;
 
-					glm::vec3 pixel_point(pointX, pointY, viewport_center.z);
-
-					glm::vec3 direction = pixel_point - camera_origin;
-					direction = glm::normalize(direction);
-					Ray ray(camera_origin, direction); // ray traversal
+					glm::vec3 direction = glm::normalize(forward + pointX * right + pointY * up);
+					Ray ray(cameraPosition, direction); // ray traversal
 
 					// Each sample is limited to what the image can display before averaging,
-					// otherwise one very bright sample would wipe out the anti-aliasing of an edge
-					color += glm::min(trace_ray(ray), glm::vec3(1.0f));
+					// otherwise one very bright sample would wipe out the anti-aliasing of an edge.
+					// Light that is much brighter than that is kept separately and becomes the glow around bright things.
+					glm::vec3 sampleColor = trace_ray(ray);
+					color += glm::min(sampleColor, glm::vec3(1.0f));
+					excess += glm::clamp(sampleColor - GLOW_THRESHOLD, glm::vec3(0.0f), glm::vec3(GLOW_LIMIT));
 				}
 
-				image.setPixel(i, j, toneMapping(color / (float)sampleCount));
+				picture[j * width + i] = color / (float)sampleCount;
+				glow[j * width + i] = excess / (float)sampleCount;
 			}
 	};
 
@@ -1840,12 +2728,19 @@ int main(int argc, const char *argv[])
 	for (std::thread &thread : threads)
 		thread.join();
 
+	addGlow(picture, glow, width, height);
+
+	Image image(width, height); // Create an image where we will store the result
+	for (int j = 0; j < height; j++)
+		for (int i = 0; i < width; i++)
+			image.setPixel(i, j, toneMapping(picture[j * width + i]));
+
 	float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
 	cout << "It took " << seconds << " seconds to load the scene and render the image on " << threadCount << " threads." << endl;
 	cout << "I could render at " << 1.0f / seconds << " frames per second." << endl;
 
 	// Writing the final results of the rendering
-	if (argc == 2)
+	if (argc >= 2)
 	{
 		image.writeImage(argv[1]);
 	}

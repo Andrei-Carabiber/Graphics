@@ -64,3 +64,10 @@ meshes/*.z[0-9][0-9]
 
 # Wavefront meshes share the .obj extension with compiler object files: keep them
 !meshes/*.obj
+!meshes/**/*.obj
+
+# macOS resource-fork files that come along inside downloaded archives
+._*
+
+# --- Python ---
+__pycache__/
