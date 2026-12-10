@@ -23,7 +23,7 @@ struct Material
     float reflection = 0.0f; /*1.0 means it reflects all, 0.0 means it reflects 0% */
     bool refracts = false;
     float refractiveIndex = 1.0f;
-    float absorptionIndex = 0.0f; /* The bigger the absorptionIndex, the more light it blocks */
+    glm::vec3 absorption = glm::vec3(0.0f); /* Per-channel absorption coefficient (Beer-Lambert). The bigger, the more of that channel is absorbed per unit distance */
 
     ImageReader *texture = nullptr;
     ImageReader *normalMap = nullptr; 
