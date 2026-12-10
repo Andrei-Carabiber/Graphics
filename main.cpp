@@ -76,6 +76,7 @@ struct Hit
 	glm::vec3 intersection; ///< Point of Intersection
 	float distance;			///< Distance from the origin of the ray to the intersection point
 	Object *object;			///< A pointer to the intersected object
+	glm::vec2 uv = glm::vec2(0.0f); ///< Texture coordinates at the intersection point, filled in by meshes
 };
 
 glm::vec3 sampleTexture(ImageReader *texture, glm::vec2 uv)
@@ -645,6 +646,8 @@ private:
 	vector<glm::ivec3> faces;
 	vector<glm::vec3> normals;
 	vector<glm::ivec3> faces_n;
+	vector<glm::vec2> uvs;		///< Texture coordinates from the file (vt)
+	vector<glm::ivec3> faces_t; ///< For every face, the indices of the texture coordinates of its corners
 	AABB_Tree *tree;
 	void readMesh(const char *path)
 	{
@@ -654,6 +657,17 @@ private:
 			std::cerr << "Failed to open OBJ file: " << path << '\n';
 			return;
 		}
+
+		// Texture coordinates and normals are only used if every face has them
+		bool allFacesHaveUVs = true;
+		bool allFacesHaveNormals = true;
+
+		// OBJ indices start at 1; negative ones count back from the last element read so far
+		auto toIndex = [](const std::string &text, size_t count)
+		{
+			int index = std::stoi(text);
+			return index < 0 ? (int)count + index : index - 1;
+		};
 
 		std::string line;
 		while (std::getline(file, line))
@@ -681,46 +695,73 @@ private:
 					this->normals.push_back(glm::normalize(n));
 				}
 			}
-			else if (prefix == "f")
+			else if (prefix == "vt")
 			{
-				glm::ivec3 f;
-				glm::ivec3 fn(-1);
-				std::string tokens[3];
-
-				if (ss >> tokens[0] >> tokens[1] >> tokens[2])
+				glm::vec2 uv;
+				if (ss >> uv.x >> uv.y)
 				{
-					for (int i = 0; i < 3; i++)
-					{
-						size_t firstSlash = tokens[i].find('/');
-
-						if (firstSlash == std::string::npos)
-						{
-							f[i] = std::stoi(tokens[i]) - 1;
-						}
-						else
-						{
-							f[i] = std::stoi(tokens[i].substr(0, firstSlash)) - 1;
-
-							size_t secondSlash = tokens[i].find('/', firstSlash + 1);
-							if (secondSlash != std::string::npos && secondSlash + 1 < tokens[i].length())
-							{
-								fn[i] = std::stoi(tokens[i].substr(secondSlash + 1)) - 1;
-							}
-						}
-					}
-
-					this->faces.push_back(f);
-					if (fn.x != -1)
-					{
-						this->faces_n.push_back(fn);
-					}
+					this->uvs.push_back(uv);
 				}
 			}
+			else if (prefix == "f")
+			{
+				// Corners of the face, each written as v, v/vt, v//vn or v/vt/vn
+				vector<glm::ivec3> corners; // (vertex, texture coordinate, normal), -1 if missing
+				std::string token;
+				while (ss >> token)
+				{
+					glm::ivec3 corner(-1);
+					size_t firstSlash = token.find('/');
+					size_t secondSlash = firstSlash == std::string::npos ? std::string::npos : token.find('/', firstSlash + 1);
+
+					corner.x = toIndex(token.substr(0, firstSlash), vertices.size());
+					if (firstSlash != std::string::npos)
+					{
+						std::string uvText = token.substr(firstSlash + 1, secondSlash == std::string::npos ? std::string::npos : secondSlash - firstSlash - 1);
+						if (!uvText.empty())
+							corner.y = toIndex(uvText, uvs.size());
+					}
+					if (secondSlash != std::string::npos && secondSlash + 1 < token.length())
+					{
+						corner.z = toIndex(token.substr(secondSlash + 1), normals.size());
+					}
+					corners.push_back(corner);
+				}
+
+				// Faces with more than 3 corners (quads, polygons) are split into a fan of triangles
+				for (size_t k = 1; k + 1 < corners.size(); k++)
+				{
+					const glm::ivec3 &c0 = corners[0];
+					const glm::ivec3 &c1 = corners[k];
+					const glm::ivec3 &c2 = corners[k + 1];
+
+					this->faces.push_back(glm::ivec3(c0.x, c1.x, c2.x));
+					this->faces_t.push_back(glm::ivec3(c0.y, c1.y, c2.y));
+					this->faces_n.push_back(glm::ivec3(c0.z, c1.z, c2.z));
+
+					if (c0.y < 0 || c1.y < 0 || c2.y < 0)
+						allFacesHaveUVs = false;
+					if (c0.z < 0 || c1.z < 0 || c2.z < 0)
+						allFacesHaveNormals = false;
+				}
+			}
+		}
+
+		if (!allFacesHaveUVs)
+		{
+			faces_t.clear();
+		}
+		if (!allFacesHaveNormals)
+		{
+			// Smooth normals are computed later, in transform()
+			faces_n.clear();
+			normals.clear();
 		}
 
 		std::cout << "Loaded " << path << ": "
 				  << vertices.size() << " vertices, "
 				  << normals.size() << " normals, "
+				  << (faces_t.empty() ? 0 : uvs.size()) << " texture coordinates, "
 				  << faces.size() << " triangles." << std::endl;
 	}
 	void computeTree(AABB_Tree *node, vector<int> faces)
@@ -849,6 +890,15 @@ private:
 		{
 			closest_hit.normal = glm::normalize(glm::cross(AB, AC));
 		}
+
+		// Texture coordinates: interpolated between the three corners like the normal
+		if (!faces_t.empty())
+		{
+			float deltaA = 1.0f - deltaB - deltaC;
+			closest_hit.uv = deltaA * uvs[faces_t[f_idx].x] +
+							 deltaB * uvs[faces_t[f_idx].y] +
+							 deltaC * uvs[faces_t[f_idx].z];
+		}
 	}
 
 	/**
@@ -965,10 +1015,11 @@ public:
 		return closest_hit;
 	}
 
-	// Meshes are not textured: the OBJ texture coordinates are not read
+	// Texture coordinates come from the file (vt) and are interpolated in intersectFace;
+	// meshes without them return (0, 0)
 	glm::vec2 getUVCoordinates(Hit hit)
 	{
-		return glm::vec2(0);
+		return hit.uv;
 	}
 };
 
@@ -1560,6 +1611,12 @@ void sceneDefinition(glm::vec3 camera_origin)
 	pebbles.shininess = 20.0f;
 	pebbles.textureScaling = glm::vec2(2.0f);
 
+	Material spotTexture;
+	spotTexture.texture = new ImageReader("./textures/other/spot_texture.png");
+	spotTexture.ambient = vec3(0.05f);
+	spotTexture.specular = vec3(0.15f);
+	spotTexture.shininess = 20.0f;
+
 	Material mirror;
 	mirror.diffuse = glm::vec3(0.0f);
 	mirror.specular = glm::vec3(1.0f);
@@ -1660,6 +1717,9 @@ void sceneDefinition(glm::vec3 camera_origin)
 
 	// Glazed teapot
 	addMesh("./meshes/teapot.obj", ceramic, 2.4f, 5.0f, 8.5f, turnY(0.0f));
+
+	// Textured mesh: the cow uses the texture coordinates stored in its file
+	addMesh("./meshes/spot.obj", spotTexture, 2.2f, -2.8f, 10.5f, turnY(120.0f));
 
 	// Marble statue at the back (Perlin noise)
 	// (the file has z as its up axis, so it is first turned upright)
